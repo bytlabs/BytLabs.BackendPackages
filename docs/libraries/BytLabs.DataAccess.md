@@ -57,6 +57,57 @@ services.AddDomainEventsDecorator<Product, Guid>();   // events publish after pe
 > Note: MongoDB transactions require a replica set. Keep `UseTransactions: false` for a standalone
 > local Mongo.
 
+## Multiple data sources
+
+One service can use several stores at once — for example aggregates on Postgres and telemetry on
+Cassandra — through one fluent builder. Each source has a name, its own configuration and unit of
+work, and every repository is bound to exactly one source.
+
+```csharp
+services.AddDataAccess(configuration)                  // binds DataSources:{name} sections
+    .AddEntityFramework<AppDbContext>("Primary",
+        (o, conn) => o.UseNpgsql(conn))
+        .WithRepository<Order, Guid>()
+        .WithRepository<Product, Guid>()
+    .AddCassandra("Telemetry")
+        .WithTimeSeries<VehiclePosition, VehicleSeriesKey>(ts => ts
+            .Table("vehicle_positions")
+            .Bucket(TimeBucket.Day)
+            .Ttl(TimeSpan.FromDays(180)));
+```
+
+- **Configuration.** Each source binds from `DataSources:{name}` by default. Pass a section name to
+  bind elsewhere — `AddEntityFramework<AppDbContext>("Primary", provider, "EfDatabaseConfiguration")`
+  or `AddMongo("Primary", "MongoDatabaseConfiguration")` keep an existing top-level section — or pass
+  the configuration object directly. A missing section fails at registration.
+- **Keyed services.** Provider infrastructure (`DbContext`, `IMongoDatabase`, Cassandra session, the
+  per-source unit of work) is registered as .NET 8 keyed services, keyed by source name. The
+  per-entity services stay un-keyed: `IRepository<Order, Guid>`, `IQueryable<Order>`,
+  `ITimeSeriesRepository<VehiclePosition, VehicleSeriesKey>`. While a provider has a single source,
+  un-keyed aliases (`DbContext`, your `TDbContext`, `IMongoDatabase`, …) are registered too, so code
+  that injects them keeps working; a second source of the same provider removes them.
+- **Transactions.** A source is *transactional* when it takes part in the command transaction: EF
+  always, MongoDB when `UseTransactions` is true, Cassandra never. With one source, `IUnitOfWork` is
+  that source's own unit of work, as before. With several, `IUnitOfWork` is a `CompositeUnitOfWork`:
+  it opens and commits only the transactional source; non-transactional sources write immediately.
+  **There is no cross-store atomicity**: when the transactional source rolls back, writes already
+  sent to a non-transactional source (e.g. Cassandra telemetry) stay. They are idempotent, so a retry
+  does not duplicate them.
+- **Exactly one transactional source** by default. A service that really needs two (e.g. Postgres +
+  Mongo with transactions) must call `.AllowNonAtomicMultiSourceCommit()`: they then commit one after
+  the other in registration order, best-effort — if a later commit fails, the earlier one stays
+  committed. A rollback attempts every transactional source and rethrows the first failure.
+- **Validation** (fails fast): duplicate source names, an entity bound to two sources, a missing
+  configuration section, or several transactional sources without the opt-in. The last is also
+  checked at host start.
+- **Existing entry points keep working.** `AddEntityFrameworkDatabase<T>(cfg, provider)` is
+  `AddDataAccess().AddEntityFramework<T>("Default", cfg, provider)` and `AddMongoDatabase(cfg)` is
+  `AddDataAccess().AddMongo("Default", cfg)`. `AddEfRepository` / `AddMongoRepository` bind to the
+  single source of their kind and throw a clear error when there are several — use the builder then.
+- Health checks are named per source: `ef:{name}`, `mongo:{name}`, `cassandra:{name}`.
+
 ## Related packages
 - [BytLabs.DataAccess.MongoDB](BytLabs.DataAccess.MongoDB.md) — the MongoDB provider that consumes this.
+- [BytLabs.DataAccess.EntityFramework](BytLabs.DataAccess.EntityFramework.md) — the Entity Framework provider.
+- [BytLabs.DataAccess.Cassandra](BytLabs.DataAccess.Cassandra.md) — Cassandra / Amazon Keyspaces time series.
 - [BytLabs.Application](BytLabs.Application.md) — `IRepository`, `IUnitOfWork`, command pipeline.

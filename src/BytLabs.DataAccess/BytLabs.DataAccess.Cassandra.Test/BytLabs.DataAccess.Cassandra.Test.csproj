@@ -13,6 +13,9 @@
     <PackageReference Include="FluentAssertions" Version="6.12.0" />
     <PackageReference Include="Moq" Version="4.20.70" />
     <PackageReference Include="Testcontainers.Cassandra" Version="4.17.0" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="8.0.10" />
+    <PackageReference Include="Microsoft.Extensions.Configuration" Version="8.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="8.0.1" />
     <PackageReference Include="coverlet.collector" Version="6.0.0" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.8.0" />
     <PackageReference Include="xunit" Version="2.5.3" />
@@ -21,6 +24,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\BytLabs.DataAccess.Cassandra\BytLabs.DataAccess.Cassandra.csproj" />
+    <ProjectReference Include="..\BytLabs.DataAccess.EntityFramework\BytLabs.DataAccess.EntityFramework.csproj" />
   </ItemGroup>
 
   <ItemGroup>

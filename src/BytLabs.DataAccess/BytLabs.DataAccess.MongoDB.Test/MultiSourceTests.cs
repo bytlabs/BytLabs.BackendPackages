@@ -16,7 +16,7 @@ namespace BytLabs.DataAccess.MongoDB.Test;
 /// <summary>Starts a throw-away standalone MongoDB (no replica set: these sources run without transactions).</summary>
 public sealed class MongoContainerFixture : IAsyncLifetime
 {
-    private readonly MongoDbContainer _container = new MongoDbBuilder().WithImage("mongo:7.0").Build();
+    private readonly MongoDbContainer _container = new MongoDbBuilder("mongo:7.0").Build();
 
     public string ConnectionString => _container.GetConnectionString();
 
