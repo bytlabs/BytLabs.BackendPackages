@@ -1,0 +1,52 @@
+using BytLabs.Domain.TimeSeries;
+
+namespace BytLabs.Application.DataAccess.TimeSeries;
+
+/// <summary>
+/// Store-agnostic repository for append-mostly time-series data (telemetry, sensor readings).
+/// </summary>
+/// <typeparam name="TPoint">The point type.</typeparam>
+/// <typeparam name="TSeriesKey">The type identifying one series.</typeparam>
+/// <remarks>
+/// Every read requires a series key and a bounded time window, so no call can turn into an
+/// unbounded or filtering scan. Appends are idempotent: writing the same point again overwrites
+/// the same row instead of adding a duplicate, so retries are safe.
+/// <para>
+/// A time-series repository does not take part in the command transaction. Its writes are sent
+/// immediately and are <b>not</b> rolled back when a transactional data source rolls back.
+/// </para>
+/// </remarks>
+public interface ITimeSeriesRepository<TPoint, TSeriesKey>
+    where TPoint : ITimeSeriesPoint<TSeriesKey>
+{
+    /// <summary>
+    /// Appends one point. Re-appending the same point (same series and timestamp) is an upsert.
+    /// </summary>
+    Task AppendAsync(TPoint point, CancellationToken ct);
+
+    /// <summary>
+    /// Appends several points, possibly spanning several series. Idempotent like
+    /// <see cref="AppendAsync"/>. The batch is not atomic: on failure some points may already be stored.
+    /// </summary>
+    Task AppendBatchAsync(IReadOnlyCollection<TPoint> points, CancellationToken ct);
+
+    /// <summary>
+    /// Reads one page of points of a series in the half-open window <c>[From, To)</c>.
+    /// </summary>
+    /// <remarks>
+    /// Keep calling with the returned <see cref="TimeSeriesPage{TPoint}.ContinuationToken"/> while
+    /// <see cref="TimeSeriesPage{TPoint}.HasMore"/> is true. A page may hold fewer items than asked
+    /// for — even none — and still have more to come.
+    /// </remarks>
+    Task<TimeSeriesPage<TPoint>> QueryRangeAsync(TSeriesKey key, TimeSeriesQuery query, CancellationToken ct);
+
+    /// <summary>
+    /// Returns up to <paramref name="count"/> newest points of a series, newest first.
+    /// </summary>
+    /// <remarks>
+    /// Searches back at most the series' configured maximum look-back, or only to
+    /// <paramref name="since"/> when that is later; returns fewer than <paramref name="count"/>
+    /// rather than scanning further.
+    /// </remarks>
+    Task<IReadOnlyList<TPoint>> LatestAsync(TSeriesKey key, int count, DateTimeOffset? since, CancellationToken ct);
+}
