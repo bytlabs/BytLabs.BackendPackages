@@ -1,4 +1,5 @@
 using BytLabs.Application.DataAccess;
+using BytLabs.DataAccess.Builder;
 using BytLabs.DataAccess.Decorators;
 using BytLabs.DataAccess.DomainEvents;
 using BytLabs.DataAccess.UnitOfWork;
@@ -7,6 +8,7 @@ using GuardClauses;
 
 using MediatR;
 
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
@@ -17,6 +19,36 @@ namespace BytLabs.DataAccess
     /// </summary>
     public static class ServiceCollectionExtensions
     {
+        /// <summary>
+        /// Starts (or continues) the fluent data-access registration: named data sources, each with
+        /// its own configuration and unit of work, and repositories bound to one of them.
+        /// </summary>
+        /// <param name="services">The service collection.</param>
+        /// <param name="configuration">
+        /// Configuration sources bind from (<c>DataSources:{name}</c> by default). Optional when every
+        /// source is given its configuration object directly.
+        /// </param>
+        /// <returns>The root builder. Calling this again returns a builder over the same registry.</returns>
+        public static IDataAccessBuilder AddDataAccess(this IServiceCollection services, IConfiguration? configuration = null)
+        {
+            GuardClause.ArgumentIsNotNull(services, nameof(services));
+
+            var registry = services
+                .Where(d => !d.IsKeyedService && d.ServiceType == typeof(DataSourceRegistry))
+                .Select(d => d.ImplementationInstance)
+                .OfType<DataSourceRegistry>()
+                .FirstOrDefault();
+
+            if (registry == null)
+            {
+                registry = new DataSourceRegistry();
+                services.AddSingleton(registry);
+            }
+
+            registry.Configuration ??= configuration;
+            return new DataAccessBuilder(services, configuration ?? registry.Configuration, registry);
+        }
+
         /// <summary>
         /// Configures a repository to publish domain events when aggregates are modified.
         /// </summary>
