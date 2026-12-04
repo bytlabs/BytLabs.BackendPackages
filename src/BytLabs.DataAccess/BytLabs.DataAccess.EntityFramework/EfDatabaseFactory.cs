@@ -18,7 +18,9 @@ public class EfDatabaseFactory<TDbContext> where TDbContext : DbContext
 {
     private readonly EfDatabaseConfiguration _configuration;
     private readonly Action<DbContextOptionsBuilder, string> _configureProvider;
-    private static readonly ConcurrentDictionary<string, DbContextOptions<TDbContext>> OptionsCache = new();
+    // Per factory (one factory per data source), so two sources sharing a DbContext type and a
+    // tenant id never share cached options.
+    private readonly ConcurrentDictionary<string, DbContextOptions<TDbContext>> OptionsCache = new();
 
     /// <summary>
     /// Initializes a new instance of the <see cref="EfDatabaseFactory{TDbContext}"/> class.

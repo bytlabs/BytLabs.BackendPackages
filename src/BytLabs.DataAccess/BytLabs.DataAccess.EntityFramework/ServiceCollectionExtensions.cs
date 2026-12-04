@@ -1,12 +1,13 @@
 using BytLabs.Application.DataAccess;
+using BytLabs.DataAccess.Builder;
+using BytLabs.DataAccess.EntityFramework.Builder;
 using BytLabs.DataAccess.EntityFramework.Configuration;
 using BytLabs.Domain.Entities;
 using BytLabs.Infrastructure.Exceptions;
-using BytLabs.Multitenancy;
 using GuardClauses;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace BytLabs.DataAccess.EntityFramework;
 
@@ -27,6 +28,10 @@ public static class ServiceCollectionExtensions
     /// <c>(options, conn) =&gt; options.UseNpgsql(conn)</c>.
     /// </param>
     /// <exception cref="InfrastructureException">Thrown when <c>UseTransactions</c> is false.</exception>
+    /// <remarks>
+    /// Equivalent to <c>services.AddDataAccess().AddEntityFramework&lt;TDbContext&gt;("Default", config, configureProvider)</c>.
+    /// To register several data sources, use <c>AddDataAccess()</c> directly.
+    /// </remarks>
     public static IServiceCollection AddEntityFrameworkDatabase<TDbContext>(
         this IServiceCollection services,
         EfDatabaseConfiguration config,
@@ -36,39 +41,63 @@ public static class ServiceCollectionExtensions
         GuardClause.ArgumentIsNotNull(config, nameof(config));
         GuardClause.ArgumentIsNotNull(configureProvider, nameof(configureProvider));
 
-        if (!config.UseTransactions)
-            throw new InfrastructureException(
-                "BytLabs.DataAccess.EntityFramework requires UseTransactions to be true: " +
-                "SaveChanges runs inside the unit-of-work commit driven by the command transaction decorator.");
-
-        services.AddSingleton(config);
-
-        // Base wiring: unit-of-work options + command transaction decorator.
-        services.AddDatabase(config);
-
-        // Per-tenant DbContext factory.
-        services.AddSingleton(new EfDatabaseFactory<TDbContext>(config, configureProvider));
-
-        // Scoped DbContext resolved for the current tenant.
-        services.AddScoped<DbContext>(sp =>
-        {
-            var factory = sp.GetRequiredService<EfDatabaseFactory<TDbContext>>();
-            var tenantIdProvider = sp.GetRequiredService<ITenantIdProvider>();
-            return factory.GetDbContextForTenant(tenantIdProvider.GetTenantId());
-        });
-
-        // Allow consumers to inject their concrete DbContext type (same scoped instance).
-        services.AddScoped(sp => (TDbContext)sp.GetRequiredService<DbContext>());
-
-        // Unit of work.
-        services.AddScoped<EfUnitOfWork>();
-        services.AddScoped<IUnitOfWork>(sp => sp.GetRequiredService<EfUnitOfWork>());
-
-        // Health check (provider-agnostic).
-        services.AddHealthChecks().AddDbContextCheck<TDbContext>();
-
+        services.AddDataAccess().AddEntityFramework<TDbContext>(DefaultSourceName, config, configureProvider);
         return services;
     }
+
+    /// <summary>
+    /// The source name the legacy <see cref="AddEntityFrameworkDatabase{TDbContext}"/> registers under.
+    /// </summary>
+    public const string DefaultSourceName = "Default";
+
+    /// <summary>
+    /// Adds a named Entity Framework data source whose configuration binds from
+    /// <paramref name="configSection"/>, or <c>DataSources:{name}</c> when that is <c>null</c>.
+    /// </summary>
+    /// <typeparam name="TDbContext">The source's DbContext type.</typeparam>
+    /// <param name="builder">The data-access builder (from <c>AddDataAccess(configuration)</c>).</param>
+    /// <param name="name">The source name; also the key of its keyed services.</param>
+    /// <param name="configureProvider">Applies the EF provider for a tenant connection string, e.g. <c>(o, conn) =&gt; o.UseNpgsql(conn)</c>.</param>
+    /// <param name="configSection">Section to bind instead of <c>DataSources:{name}</c>, e.g. the legacy <c>EfDatabaseConfiguration</c>.</param>
+    /// <exception cref="InfrastructureException">The section is missing, or <c>UseTransactions</c> is false.</exception>
+    public static EfDataSourceBuilder<TDbContext> AddEntityFramework<TDbContext>(
+        this IDataAccessBuilder builder,
+        string name,
+        Action<DbContextOptionsBuilder, string> configureProvider,
+        string? configSection = null)
+        where TDbContext : DbContext
+    {
+        GuardClause.ArgumentIsNotNull(builder, nameof(builder));
+        GuardClause.ArgumentIsNotNull(name, nameof(name));
+
+        var section = DataSourceBuilder.SectionFor(builder.Configuration, name, configSection)
+            ?? throw new InfrastructureException(
+                $"Configuration section '{DataSourceBuilder.DefaultSectionPath(name, configSection)}' for Entity Framework data source '{name}' was not found.");
+
+        var config = section.Get<EfDatabaseConfiguration>() ?? new EfDatabaseConfiguration();
+        return builder.AddEntityFramework<TDbContext>(name, config, configureProvider);
+    }
+
+    /// <summary>
+    /// Adds a named Entity Framework data source with an explicit configuration object.
+    /// </summary>
+    /// <remarks>
+    /// Registers, keyed by <paramref name="name"/>: the configuration, the per-tenant
+    /// <see cref="EfDatabaseFactory{TDbContext}"/>, the scoped <see cref="DbContext"/> /
+    /// <typeparamref name="TDbContext"/> and the source's unit of work. While this is the only EF
+    /// source, un-keyed <see cref="DbContext"/>, <typeparamref name="TDbContext"/>,
+    /// <see cref="EfDatabaseConfiguration"/>, <see cref="EfUnitOfWork"/> and
+    /// <see cref="EfDatabaseFactory{TDbContext}"/> aliases are registered too; adding a second EF
+    /// source removes them. An EF source is always transactional.
+    /// </remarks>
+    /// <exception cref="InfrastructureException"><c>UseTransactions</c> is false, or the name is taken.</exception>
+    public static EfDataSourceBuilder<TDbContext> AddEntityFramework<TDbContext>(
+        this IDataAccessBuilder builder,
+        string name,
+        EfDatabaseConfiguration config,
+        Action<DbContextOptionsBuilder, string> configureProvider)
+        where TDbContext : DbContext
+        => EfRegistration.AddSource<TDbContext>(builder, name, config, configureProvider);
 
     /// <summary>
     /// Registers the data-access services for an aggregate root:
@@ -83,40 +112,22 @@ public static class ServiceCollectionExtensions
     /// </description></item>
     /// </list>
     /// </summary>
+    /// <remarks>
+    /// Binds the aggregate to the single registered Entity Framework data source. With several EF
+    /// sources, use <c>AddDataAccess().AddEntityFramework(name, …).WithRepository&lt;…&gt;()</c>.
+    /// </remarks>
+    /// <exception cref="InfrastructureException">Several Entity Framework data sources are registered.</exception>
     public static IServiceCollection AddEfRepository<TEntity, TIdentity>(this IServiceCollection services)
         where TEntity : class, IAggregateRoot<TIdentity>
     {
-        // Write side: tracked repository + domain-event dispatch decorator.
-        services.TryAddScoped<IRepository<TEntity, TIdentity>, EfRepository<TEntity, TIdentity>>();
-        services.AddDomainEventsDecorator<TEntity, TIdentity>();
+        var builder = services.AddDataAccess();
+        var sources = builder.Registry.SourcesOf(EfRegistration.Provider);
+        if (sources.Count > 1)
+            throw new InfrastructureException(
+                $"Several Entity Framework data sources are registered; bind '{typeof(TEntity).Name}' with " +
+                "AddDataAccess().AddEntityFramework(name, …).WithRepository<…>().");
 
-        // Read side: a no-tracking queryable over the current tenant's DbContext, for queries only.
-        // The DbSet is resolved by locating the model's entity type by CLR type name and invoking the
-        // parameterless DbContext.Set<T>() for that exact CLR type — rather than Set<TEntity>()
-        // directly. This avoids "Cannot create a DbSet ... not part of the model" failures when the
-        // model's mapped CLR type does not match the requested TEntity by identity.
-        services.TryAddScoped<IQueryable<TEntity>>(sp =>
-        {
-            var efDatabase = sp.GetRequiredService<DbContext>();
-
-            var entityType = efDatabase.Model.GetEntityTypes()
-                .FirstOrDefault(e => e.ClrType.Name == typeof(TEntity).Name);
-
-            if (entityType == null)
-                throw new InvalidOperationException($"Entity {typeof(TEntity).Name} not found.");
-
-            var dbSetMethod = typeof(DbContext).GetMethods()
-                .First(m => m.Name == nameof(DbContext.Set)
-                            && m.GetGenericArguments().Length == 1
-                            && m.GetParameters().Length == 0);
-
-            var genericMethod = dbSetMethod.MakeGenericMethod(entityType.ClrType);
-
-            var dbSet = genericMethod.Invoke(efDatabase, null)!;
-
-            return ((IQueryable<TEntity>)dbSet).AsNoTracking();
-        });
-
+        EfRegistration.AddRepository<TEntity, TIdentity>(builder, sources.Count == 1 ? sources[0].Name : null);
         return services;
     }
 }

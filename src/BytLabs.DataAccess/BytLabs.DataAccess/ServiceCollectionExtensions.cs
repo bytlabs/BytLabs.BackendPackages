@@ -117,7 +117,8 @@ namespace BytLabs.DataAccess
         /// <remarks>
         /// Adds the source to the registry (duplicate names throw); registers the first source's
         /// configuration as the un-keyed <see cref="DatabaseConfiguration"/> (back-compat);
-        /// registers <see cref="CompositeUnitOfWork"/> as the single <see cref="IUnitOfWork"/>;
+        /// registers the single <see cref="IUnitOfWork"/> (the source's own unit of work when it is the
+        /// only source, otherwise <see cref="CompositeUnitOfWork"/>);
         /// adds the command transaction decorator when the source is transactional; and validates
         /// the registry on host start.
         /// </remarks>
@@ -135,7 +136,17 @@ namespace BytLabs.DataAccess
             services.TryAddSingleton<DatabaseConfiguration>(configuration);
             services.TryAddSingleton(new UnitOfWorkOptions { UseTransactions = descriptor.IsTransactional });
             services.TryAddScoped<UnitOfWorkFactory>();
-            services.TryAddScoped<IUnitOfWork, CompositeUnitOfWork>();
+            services.TryAddScoped<CompositeUnitOfWork>();
+            services.TryAddScoped<IUnitOfWork>(sp =>
+            {
+                // With a single source, IUnitOfWork is that source's own unit of work, exactly as
+                // before the builder existed (callers cast it to EfUnitOfWork / MongoUnitOfWork).
+                // With several, the composite drives them all.
+                var sources = sp.GetRequiredService<DataSourceRegistry>().Sources;
+                return sources.Count == 1
+                    ? sp.GetRequiredKeyedService<IDataSourceUnitOfWork>(sources[0].Name)
+                    : sp.GetRequiredService<CompositeUnitOfWork>();
+            });
 
             if (descriptor.IsTransactional)
                 services.AddTransactionDecorator();
@@ -149,6 +160,45 @@ namespace BytLabs.DataAccess
                         return true;
                     })
                     .ValidateOnStart();
+            }
+
+            return builder;
+        }
+
+        /// <summary>
+        /// Registers un-keyed aliases (e.g. <c>DbContext</c>, <c>IMongoDatabase</c>) for the keyed
+        /// services of a provider's source — but only while that provider has exactly one source.
+        /// When a second source of the same provider is added, every alias registered this way is
+        /// removed, so ambiguous un-keyed injection fails loudly instead of silently picking one.
+        /// Called by provider packages; not meant for application code.
+        /// </summary>
+        /// <param name="builder">The data-access builder.</param>
+        /// <param name="provider">The provider kind (as in <see cref="DataSourceDescriptor.Provider"/>).</param>
+        /// <param name="aliases">The un-keyed descriptors to add (each only if its service type is not registered yet).</param>
+        [EditorBrowsable(EditorBrowsableState.Never)]
+        public static IDataAccessBuilder ApplySoleSourceAliases(this IDataAccessBuilder builder, string provider, params ServiceDescriptor[] aliases)
+        {
+            GuardClause.ArgumentIsNotNull(builder, nameof(builder));
+            GuardClause.ArgumentIsNotNull(provider, nameof(provider));
+
+            var tracked = builder.Registry.SoleSourceAliases;
+            if (!tracked.TryGetValue(provider, out var list))
+                tracked[provider] = list = new List<ServiceDescriptor>();
+
+            if (builder.Registry.SourcesOf(provider).Count > 1)
+            {
+                foreach (var alias in list)
+                    builder.Services.Remove(alias);
+                list.Clear();
+                return builder;
+            }
+
+            foreach (var alias in aliases)
+            {
+                if (builder.Services.Any(d => !d.IsKeyedService && d.ServiceType == alias.ServiceType))
+                    continue;
+                builder.Services.Add(alias);
+                list.Add(alias);
             }
 
             return builder;

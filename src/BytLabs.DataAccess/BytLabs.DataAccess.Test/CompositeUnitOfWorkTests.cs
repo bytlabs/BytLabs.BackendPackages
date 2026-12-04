@@ -1,3 +1,4 @@
+using BytLabs.Application.DataAccess;
 using BytLabs.DataAccess.Builder;
 using BytLabs.DataAccess.Decorators;
 using BytLabs.DataAccess.UnitOfWork;
@@ -107,7 +108,29 @@ public class CompositeUnitOfWorkTests
         services.AddDataAccess().RegisterDataSourceCore(new("cass", "Cassandra", false), new DatabaseConfiguration { UseTransactions = false });
 
         services.Any(d => !d.IsKeyedService && d.ImplementationType == typeof(CommandTransactionDecorator<,>)).Should().BeFalse();
-        services.Any(d => !d.IsKeyedService && d.ImplementationType == typeof(CompositeUnitOfWork)).Should().BeTrue();
+        services.Any(d => !d.IsKeyedService && d.ServiceType == typeof(IUnitOfWork)).Should().BeTrue();
+    }
+
+    [Fact]
+    public void IUnitOfWork_is_the_source_unit_of_work_with_one_source_and_the_composite_with_several()
+    {
+        var single = new ServiceCollection();
+        var part = Part("pg", true).Object;
+        single.AddKeyedScoped<IDataSourceUnitOfWork>("pg", (_, _) => part);
+        single.AddDataAccess().RegisterDataSourceCore(new("pg", "EF", true), new DatabaseConfiguration());
+        using (var sp = single.BuildServiceProvider())
+        using (var scope = sp.CreateScope())
+            scope.ServiceProvider.GetRequiredService<IUnitOfWork>().Should().BeSameAs(part);
+
+        var several = new ServiceCollection();
+        several.AddScoped<IDataSourceUnitOfWork>(_ => Part("pg", true).Object);
+        several.AddScoped<IDataSourceUnitOfWork>(_ => Part("cass", false).Object);
+        var b = several.AddDataAccess();
+        b.RegisterDataSourceCore(new("pg", "EF", true), new DatabaseConfiguration());
+        b.RegisterDataSourceCore(new("cass", "Cassandra", false), new DatabaseConfiguration { UseTransactions = false });
+        using (var sp = several.BuildServiceProvider())
+        using (var scope = sp.CreateScope())
+            scope.ServiceProvider.GetRequiredService<IUnitOfWork>().Should().BeOfType<CompositeUnitOfWork>();
     }
 
     [Fact]

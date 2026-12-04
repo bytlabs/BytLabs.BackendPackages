@@ -38,6 +38,12 @@ public sealed class DataSourceRegistry
     internal IConfiguration? Configuration { get; set; }
 
     /// <summary>
+    /// Un-keyed alias descriptors each provider registered while it had a single source.
+    /// </summary>
+    internal Dictionary<string, List<Microsoft.Extensions.DependencyInjection.ServiceDescriptor>> SoleSourceAliases { get; }
+        = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Registers a data source.
     /// </summary>
     /// <exception cref="InfrastructureException">A source with the same name (case-insensitive) exists.</exception>
