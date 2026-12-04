@@ -11,25 +11,30 @@ namespace BytLabs.DataAccess.Cassandra.Tenancy;
 public sealed class CassandraKeyspaceResolver
 {
     private readonly Dictionary<string, string> _keyspaces;
-    private readonly ITenantIdProvider _tenants;
+    private readonly ITenantIdProvider? _tenants;
 
     /// <summary>
     /// Builds the tenant → keyspace map and validates it.
     /// </summary>
+    /// <param name="config">The source configuration (prefix + tenant allow-list).</param>
+    /// <param name="tenants">
+    /// The current-tenant provider; <c>null</c> for tenant-less use (schema management), where only
+    /// <see cref="ResolveFor"/> and <see cref="All"/> are available.
+    /// </param>
     /// <exception cref="InfrastructureException">
     /// A keyspace name is invalid, or two tenants map to the same keyspace.
     /// </exception>
-    public CassandraKeyspaceResolver(CassandraDatabaseConfiguration config, ITenantIdProvider tenants)
+    public CassandraKeyspaceResolver(CassandraDatabaseConfiguration config, ITenantIdProvider? tenants)
     {
         GuardClause.ArgumentIsNotNull(config, nameof(config));
-        GuardClause.ArgumentIsNotNull(tenants, nameof(tenants));
         _tenants = tenants;
         _keyspaces = BuildMap(config);
     }
 
     /// <summary>The keyspace of the current tenant (from <see cref="ITenantIdProvider"/>).</summary>
     /// <exception cref="InfrastructureException">The tenant is not configured on this source.</exception>
-    public string ResolveCurrent() => ResolveFor(_tenants.GetTenantId().Value);
+    public string ResolveCurrent()
+        => ResolveFor((_tenants ?? throw new InfrastructureException("This keyspace resolver has no tenant provider.")).GetTenantId().Value);
 
     /// <summary>The keyspace of a tenant.</summary>
     /// <exception cref="InfrastructureException">The tenant is not configured on this source.</exception>

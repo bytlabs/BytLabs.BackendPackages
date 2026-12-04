@@ -1,0 +1,74 @@
+using BytLabs.DataAccess.Cassandra.Test.Model;
+using BytLabs.DataAccess.Cassandra.TimeSeries;
+using BytLabs.Infrastructure.Exceptions;
+using FluentAssertions;
+
+namespace BytLabs.DataAccess.Cassandra.Test;
+
+public class TableMapTests
+{
+    private static TimeSeriesTableMap<SensorReading, SensorKey> Map(Action<TimeSeriesOptionsBuilder<SensorReading, SensorKey>>? configure = null)
+    {
+        var builder = new TimeSeriesOptionsBuilder<SensorReading, SensorKey>().Table("sensor_readings");
+        configure?.Invoke(builder);
+        return new TimeSeriesTableMap<SensorReading, SensorKey>(builder.Build());
+    }
+
+    [Fact]
+    public void Table_cql_matches_physical_model()
+        => Map().CreateTableCql("ks").Should()
+            .Contain("CREATE TABLE IF NOT EXISTS ks.sensor_readings")
+            .And.Contain("PRIMARY KEY ((device_id, channel, bucket), ts)")
+            .And.Contain("CLUSTERING ORDER BY (ts DESC)");
+
+    [Fact]
+    public void Discriminator_adds_clustering_column()
+        => Map(b => b.Discriminator(p => p.Sequence)).CreateTableCql("ks").Should()
+            .Contain("PRIMARY KEY ((device_id, channel, bucket), ts, sequence)")
+            .And.Contain("CLUSTERING ORDER BY (ts DESC, sequence ASC)");
+
+    [Fact]
+    public void Point_property_matching_key_column_is_not_duplicated()
+    {
+        var map = Map();
+        map.Columns.Count(c => c == "device_id").Should().Be(1);
+        map.Columns.Should().Equal("device_id", "channel", "bucket", "ts", "reading", "sequence", "quality", "counter");
+        map.CreateTableCql("ks").Should().Contain("reading double").And.Contain("quality text").And.Contain("counter bigint");
+    }
+
+    [Fact]
+    public void Column_override_renames_value_column()
+        => Map(b => b.Column(p => p.Reading, "celsius")).Columns.Should().Contain("celsius").And.NotContain("reading");
+
+    [Fact]
+    public void Unsupported_property_type_throws_naming_property()
+        => FluentActions.Invoking(() => new TimeSeriesTableMap<BadReading, SensorKey>(
+                new TimeSeriesOptionsBuilder<BadReading, SensorKey>().Table("bad").Build()))
+            .Should().Throw<InfrastructureException>().WithMessage("*Samples*");
+
+    [Fact]
+    public void Invalid_table_name_throws()
+        => FluentActions.Invoking(() => new TimeSeriesOptionsBuilder<SensorReading, SensorKey>().Table("Sensor-Readings").Build())
+            .Should().Throw<InfrastructureException>();
+
+    [Fact]
+    public void Timestamp_is_truncated_to_utc_millisecond()
+    {
+        var map = Map();
+        var ts = new DateTimeOffset(2026, 3, 15, 10, 0, 0, TimeSpan.FromHours(2)).AddTicks(1234567);
+        var values = map.RowValues(new SensorReading(Guid.NewGuid(), "temp", ts, 1.5));
+
+        var stored = (DateTimeOffset)values[map.Columns.ToList().IndexOf("ts")]!;
+        stored.Should().Be(new DateTimeOffset(2026, 3, 15, 8, 0, 0, 123, TimeSpan.Zero));
+        stored.Offset.Should().Be(TimeSpan.Zero);
+        values[map.Columns.ToList().IndexOf("bucket")].Should().Be(new DateTimeOffset(2026, 3, 15, 0, 0, 0, TimeSpan.Zero));
+        values[map.Columns.ToList().IndexOf("quality")].Should().Be("Good");
+    }
+
+    [Fact]
+    public void KeyValues_follow_key_declaration_order()
+    {
+        var id = Guid.NewGuid();
+        Map().KeyValues(new SensorKey(id, "temp")).Should().Equal(id, "temp");
+    }
+}
