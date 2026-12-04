@@ -5,6 +5,7 @@ using BytLabs.DataAccess.DomainEvents;
 using BytLabs.DataAccess.UnitOfWork;
 using BytLabs.Domain.Entities;
 using GuardClauses;
+using System.ComponentModel;
 
 using MediatR;
 
@@ -106,6 +107,54 @@ namespace BytLabs.DataAccess
         }
 
         /// <summary>
+        /// Registers the shared plumbing for one named data source. Called by provider packages from
+        /// their <c>AddXxx(name, …)</c> builder extensions; not meant for application code.
+        /// </summary>
+        /// <param name="builder">The data-access builder.</param>
+        /// <param name="descriptor">The source being added.</param>
+        /// <param name="configuration">The source's configuration.</param>
+        /// <returns>The same builder.</returns>
+        /// <remarks>
+        /// Adds the source to the registry (duplicate names throw); registers the first source's
+        /// configuration as the un-keyed <see cref="DatabaseConfiguration"/> (back-compat);
+        /// registers <see cref="CompositeUnitOfWork"/> as the single <see cref="IUnitOfWork"/>;
+        /// adds the command transaction decorator when the source is transactional; and validates
+        /// the registry on host start.
+        /// </remarks>
+        [EditorBrowsable(EditorBrowsableState.Never)]
+        public static IDataAccessBuilder RegisterDataSourceCore(this IDataAccessBuilder builder, DataSourceDescriptor descriptor, DatabaseConfiguration configuration)
+        {
+            GuardClause.ArgumentIsNotNull(builder, nameof(builder));
+            GuardClause.ArgumentIsNotNull(descriptor, nameof(descriptor));
+            GuardClause.ArgumentIsNotNull(configuration, nameof(configuration));
+
+            var services = builder.Services;
+            var registry = builder.Registry;
+            registry.AddSource(descriptor);
+
+            services.TryAddSingleton<DatabaseConfiguration>(configuration);
+            services.TryAddSingleton(new UnitOfWorkOptions { UseTransactions = descriptor.IsTransactional });
+            services.TryAddScoped<UnitOfWorkFactory>();
+            services.TryAddScoped<IUnitOfWork, CompositeUnitOfWork>();
+
+            if (descriptor.IsTransactional)
+                services.AddTransactionDecorator();
+
+            if (registry.Sources.Count == 1)
+            {
+                services.AddOptions<DataAccessValidationOptions>()
+                    .Validate(_ =>
+                    {
+                        registry.Validate();
+                        return true;
+                    })
+                    .ValidateOnStart();
+            }
+
+            return builder;
+        }
+
+        /// <summary>
         /// Adds decortor to create transaction for command handlers.
         /// </summary>
         /// <param name="services">The service collection.</param>
@@ -113,10 +162,17 @@ namespace BytLabs.DataAccess
         private static IServiceCollection AddTransactionDecorator(this IServiceCollection services)
         {
             services.TryAddScoped<ICommandTransactionManager, CommandTransactionManager>();
-            if (services.All(x => x.ImplementationType != typeof(CommandTransactionDecorator<,>)))
+            if (services.All(x => x.IsKeyedService || x.ImplementationType != typeof(CommandTransactionDecorator<,>)))
                 services.AddScoped(typeof(IPipelineBehavior<,>), typeof(CommandTransactionDecorator<,>));
 
             return services;
         }
+    }
+
+    /// <summary>
+    /// Options marker whose validation runs <see cref="DataSourceRegistry.Validate"/> on host start.
+    /// </summary>
+    internal sealed class DataAccessValidationOptions
+    {
     }
 }
