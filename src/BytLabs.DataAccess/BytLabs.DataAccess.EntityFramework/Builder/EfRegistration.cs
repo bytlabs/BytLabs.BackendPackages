@@ -71,7 +71,10 @@ internal static class EfRegistration
 
         services.AddHealthChecks().Add(new HealthCheckRegistration(
             $"ef:{name}",
-            sp => new EfDataSourceHealthCheck(sp.GetRequiredService<IServiceScopeFactory>(), name),
+            sp => new EfDataSourceHealthCheck<TDbContext>(
+                sp.GetRequiredKeyedService<EfDatabaseConfiguration>(name),
+                sp.GetRequiredKeyedService<EfDatabaseFactory<TDbContext>>(name),
+                name),
             failureStatus: null,
             tags: EfHealthChecks.Tags));
 
@@ -127,23 +130,42 @@ internal static class EfRegistration
 }
 
 /// <summary>
-/// Health check for one EF data source: can its DbContext (for the current tenant) connect.
+/// Health check for one EF data source: can every configured tenant's database be reached.
 /// </summary>
-internal sealed class EfDataSourceHealthCheck(IServiceScopeFactory scopeFactory, string sourceName) : IHealthCheck
+/// <remarks>
+/// It checks the configured tenants rather than the request's tenant, because health endpoints are
+/// called by probes that send no tenant; resolving the request tenant there always fails.
+/// </remarks>
+internal sealed class EfDataSourceHealthCheck<TDbContext>(
+    EfDatabaseConfiguration config,
+    EfDatabaseFactory<TDbContext> factory,
+    string sourceName) : IHealthCheck
+    where TDbContext : DbContext
 {
     public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
     {
-        try
+        var failed = new List<string>();
+        Exception? firstError = null;
+        foreach (var tenant in config.Tenants)
         {
-            await using var scope = scopeFactory.CreateAsyncScope();
-            var db = scope.ServiceProvider.GetRequiredKeyedService<DbContext>(sourceName);
-            return await db.Database.CanConnectAsync(cancellationToken)
-                ? HealthCheckResult.Healthy()
-                : new HealthCheckResult(context.Registration.FailureStatus, $"EF data source '{sourceName}' cannot connect.");
+            try
+            {
+                await using var db = factory.GetDbContextForTenant(new TenantId(tenant.TenantId));
+                if (!await db.Database.CanConnectAsync(cancellationToken))
+                    failed.Add(tenant.TenantId);
+            }
+            catch (Exception ex)
+            {
+                firstError ??= ex;
+                failed.Add(tenant.TenantId);
+            }
         }
-        catch (Exception ex)
-        {
-            return new HealthCheckResult(context.Registration.FailureStatus, $"EF data source '{sourceName}' check failed.", ex);
-        }
+
+        return failed.Count == 0
+            ? HealthCheckResult.Healthy()
+            : new HealthCheckResult(
+                context.Registration.FailureStatus,
+                $"EF data source '{sourceName}' cannot connect for tenant(s) {string.Join(", ", failed.Select(t => $"'{t}'"))}.",
+                firstError);
     }
 }
