@@ -144,7 +144,15 @@ public sealed class TimeSeriesTableMap<TPoint, TKey> : ITimeSeriesTableDefinitio
     /// An exclusive upper bound in stored precision: UTC, rounded <b>up</b> to the millisecond, so a
     /// point stored truncated just below a sub-millisecond bound is still inside the range.
     /// </summary>
-    public static DateTimeOffset NormalizeExclusiveUpperBound(DateTimeOffset value)
+    public static DateTimeOffset NormalizeExclusiveUpperBound(DateTimeOffset value) => RoundUpToMillisecond(value);
+
+    /// <summary>
+    /// An inclusive lower bound in stored precision: UTC, rounded <b>up</b> to the millisecond, so a
+    /// point stored just below a sub-millisecond bound is not returned.
+    /// </summary>
+    public static DateTimeOffset NormalizeInclusiveLowerBound(DateTimeOffset value) => RoundUpToMillisecond(value);
+
+    private static DateTimeOffset RoundUpToMillisecond(DateTimeOffset value)
     {
         var truncated = NormalizeTimestamp(value);
         return truncated.UtcTicks == value.UtcTicks ? truncated : truncated.AddMilliseconds(1);

@@ -58,6 +58,7 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
         ContinuationToken? token, int maxBuckets, CancellationToken ct)
     {
         var newestFirst = order == TimeSeriesOrder.NewestFirst;
+        from = TimeSeriesTableMap<TPoint, TKey>.NormalizeInclusiveLowerBound(from);
         to = TimeSeriesTableMap<TPoint, TKey>.NormalizeExclusiveUpperBound(to);
         var firstBucket = TimeBucketMath.Floor(from, _options.Bucket);
         var lastBucket = TimeBucketMath.Floor(to.AddMilliseconds(-1), _options.Bucket);
@@ -69,7 +70,7 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
         var select = await _statements.GetAsync(SelectCql(_keyspaces.ResolveCurrent(), newestFirst));
         var session = _sessions.GetSession();
         var keyValues = _map.KeyValues(key);
-        var fromValue = TimeSeriesTableMap<TPoint, TKey>.NormalizeTimestamp(from);
+        var fromValue = from;
         var toValue = to;
 
         var items = new List<TPoint>();

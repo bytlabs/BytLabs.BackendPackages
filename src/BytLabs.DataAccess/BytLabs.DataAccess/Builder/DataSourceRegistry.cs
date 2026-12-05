@@ -10,7 +10,7 @@ namespace BytLabs.DataAccess.Builder;
 /// <param name="Name">The source name (unique, case-insensitive); also the key of its keyed services.</param>
 /// <param name="Provider">The provider kind, e.g. <c>EntityFramework</c>, <c>MongoDB</c>, <c>Cassandra</c>.</param>
 /// <param name="IsTransactional">Whether the source takes part in the command transaction.</param>
-public sealed record DataSourceDescriptor(string Name, string Provider, bool IsTransactional);
+public sealed record DataSourceDescriptor(string Name, string Provider, bool IsTransactional, bool IsLegacy = false);
 
 /// <summary>
 /// The set of data sources a service registered, and which entity is bound to which source.
@@ -92,7 +92,9 @@ public sealed class DataSourceRegistry
     public void Validate()
     {
         var transactional = _sources.Where(s => s.IsTransactional).ToList();
-        if (transactional.Count > 1 && !AllowNonAtomicMultiSourceCommit)
+        // Sources added by the pre-builder entry points (AddEntityFrameworkDatabase/AddMongoDatabase)
+        // may share a service, as they always could; any other mix needs the explicit opt-in.
+        if (transactional.Count > 1 && !AllowNonAtomicMultiSourceCommit && !transactional.All(s => s.IsLegacy))
             throw new InfrastructureException(
                 $"Data sources {string.Join(", ", transactional.Select(s => $"'{s.Name}'"))} are all transactional. " +
                 "Only one data source can own the command transaction; there is no atomic commit across sources. " +

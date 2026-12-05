@@ -51,8 +51,7 @@ namespace BytLabs.DataAccess.MongoDB
         {
             GuardClause.ArgumentIsNotNull(config, nameof(config));
 
-            // See AddEntityFrameworkDatabase: an app may also call it, so both may be transactional.
-            AddMongoSource(service.AddDataAccess().AllowNonAtomicMultiSourceCommit(), DefaultSourceName, config, legacy: true);
+            AddMongoSource(service.AddDataAccess(), DefaultSourceName, config, legacy: true);
             return service;
         }
 
@@ -108,7 +107,7 @@ namespace BytLabs.DataAccess.MongoDB
 
             RegisterDynamicDataSerializer();
 
-            builder.RegisterDataSourceCore(new DataSourceDescriptor(name, MongoProvider, config.UseTransactions), config);
+            builder.RegisterDataSourceCore(new DataSourceDescriptor(name, MongoProvider, config.UseTransactions, legacy), config);
 
             RegisterMongoDbServices(builder, name, config, legacy);
 
@@ -141,7 +140,11 @@ namespace BytLabs.DataAccess.MongoDB
                     $"Several MongoDB data sources are registered; bind '{typeof(TEntity).Name}' with " +
                     "AddDataAccess().AddMongo(name, …).WithRepository<…>().");
 
-            AddRepository<TEntity, TIdentity>(builder, sources.Count == 1 ? sources[0].Name : null, collectionName, autoMap, configureEntity);
+            var sourceName = sources.Count == 1 ? sources[0].Name : null;
+            if (sourceName != null && builder.Registry.FindSourceFor(typeof(TEntity)) == sourceName)
+                return services; // already registered; a repeat call was a no-op before data sources existed
+
+            AddRepository<TEntity, TIdentity>(builder, sourceName, collectionName, autoMap, configureEntity);
             return services;
         }
 
@@ -313,7 +316,10 @@ namespace BytLabs.DataAccess.MongoDB
             // AddMongoDatabase never registered a health check; adding one now could turn an
             // existing /health endpoint unhealthy on upgrade, so only named sources get it.
             if (legacy)
+            {
+                service.AddHealthChecks(); // what AddMongoDatabase always did: the service, no checks
                 return;
+            }
 
             service.AddHealthChecks().Add(new HealthCheckRegistration(
                 $"mongo:{name}",

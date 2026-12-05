@@ -96,15 +96,25 @@ services.AddDataAccess(configuration)                  // binds DataSources:{nam
 - **Exactly one transactional source** by default. A service that really needs two (e.g. Postgres +
   Mongo with transactions) must call `.AllowNonAtomicMultiSourceCommit()`: they then commit one after
   the other in registration order, best-effort — if a later commit fails, the earlier one stays
-  committed. A rollback attempts every transactional source and rethrows the first failure.
+  committed. A rollback then rolls back only the sources that had not committed yet, so the error
+  you see is the commit failure itself. If a transaction fails to open, the ones already opened are
+  rolled back and the open failure is reported.
 - **Validation** (fails fast): duplicate source names, an entity bound to two sources, a missing
   configuration section, or several transactional sources without the opt-in. The last is also
   checked at host start.
-- **Existing entry points keep working.** `AddEntityFrameworkDatabase<T>(cfg, provider)` is
-  `AddDataAccess().AddEntityFramework<T>("Default", cfg, provider)` and `AddMongoDatabase(cfg)` is
-  `AddDataAccess().AddMongo("Default", cfg)`. `AddEfRepository` / `AddMongoRepository` bind to the
-  single source of their kind and throw a clear error when there are several — use the builder then.
-- Health checks are named per source: `ef:{name}`, `mongo:{name}`, `cassandra:{name}`.
+- **Existing entry points keep working.** `AddEntityFrameworkDatabase<T>(cfg, provider)` registers a
+  source named `EntityFrameworkDefault` and `AddMongoDatabase(cfg)` one named `MongoDefault`. An app
+  that calls both keeps working as before without the opt-in; mixing either of them with a
+  transactional source added through the builder still needs `.AllowNonAtomicMultiSourceCommit()`.
+  `AddEfRepository` / `AddMongoRepository` bind to the single source of their kind (a repeat call
+  is a no-op) and throw a clear error when there are several — use the builder then.
+- **Don't mix a legacy entry point with a builder source of the same provider** (e.g.
+  `AddEntityFrameworkDatabase<A>` plus `AddEntityFramework<B>("x")`): with two EF sources the
+  un-keyed `DbContext` / `A` aliases are removed, so code and health checks that inject them
+  un-keyed stop resolving. Move both to the builder instead.
+- Health checks: builder sources get `ef:{name}`, `mongo:{name}`, `cassandra:{name}`. The legacy
+  `AddEntityFrameworkDatabase` keeps its check named after the DbContext type, and the legacy
+  `AddMongoDatabase` still adds no check, exactly as before.
 
 ## Related packages
 - [BytLabs.DataAccess.MongoDB](BytLabs.DataAccess.MongoDB.md) — the MongoDB provider that consumes this.

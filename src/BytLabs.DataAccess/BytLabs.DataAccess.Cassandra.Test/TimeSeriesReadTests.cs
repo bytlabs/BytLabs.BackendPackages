@@ -63,6 +63,19 @@ public class TimeSeriesReadTests(CassandraFixture cassandra)
     }
 
     [Fact, Trait("Category", "Cassandra")]
+    public async Task Range_start_with_sub_millisecond_ticks_excludes_point_just_before_it()
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "r_day");
+        var device = Guid.NewGuid();
+        await SeedAsync(h, device, [Day1.AddHours(10)]);
+
+        var items = (await AllPagesAsync(h, device, new TimeSeriesQuery(Day1.AddHours(10).AddTicks(5_000), Day1.AddDays(1))))
+            .SelectMany(p => p.Items).ToList();
+
+        items.Should().BeEmpty();
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
     public async Task Range_oldest_first_returns_ascending()
     {
         using var h = await TimeSeriesHarness.CreateAsync(cassandra, "r_day");

@@ -39,7 +39,7 @@ internal static class EfRegistration
                 "BytLabs.DataAccess.EntityFramework requires UseTransactions to be true: " +
                 "SaveChanges runs inside the unit-of-work commit driven by the command transaction decorator.");
 
-        builder.RegisterDataSourceCore(new DataSourceDescriptor(name, Provider, true), config);
+        builder.RegisterDataSourceCore(new DataSourceDescriptor(name, Provider, true, legacy), config);
 
         var services = builder.Services;
         services.AddKeyedSingleton(name, config);

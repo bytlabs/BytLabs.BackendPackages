@@ -143,4 +143,48 @@ public class CompositeUnitOfWorkTests
 
         services.Count(d => !d.IsKeyedService && d.ImplementationType == typeof(CommandTransactionDecorator<,>)).Should().Be(1);
     }
+
+    [Fact]
+    public async Task Rollback_after_a_partial_commit_skips_parts_that_already_committed()
+    {
+        var pg = Part("pg", true);
+        var mongo = Part("mongo", true);
+        mongo.Setup(x => x.CommitAsync()).ThrowsAsync(new InvalidOperationException("write conflict"));
+        var uow = new CompositeUnitOfWork([pg.Object, mongo.Object], Registry(true, ("pg", true), ("mongo", true)));
+
+        await uow.OpenTransactionAsync();
+        await FluentActions.Awaiting(uow.CommitAsync).Should().ThrowAsync<InvalidOperationException>().WithMessage("write conflict");
+        await uow.RollbackAsync();
+
+        pg.Verify(x => x.RollbackAsync(), Times.Never);
+        mongo.Verify(x => x.RollbackAsync(), Times.Once);
+    }
+
+    [Fact]
+    public async Task Failed_open_rolls_back_parts_already_opened_and_surfaces_the_open_error()
+    {
+        var pg = Part("pg", true);
+        var mongo = Part("mongo", true);
+        mongo.Setup(x => x.OpenTransactionAsync()).ThrowsAsync(new TimeoutException("mongo down"));
+        var uow = new CompositeUnitOfWork([pg.Object, mongo.Object], Registry(true, ("pg", true), ("mongo", true)));
+
+        await FluentActions.Awaiting(uow.OpenTransactionAsync).Should().ThrowAsync<TimeoutException>().WithMessage("mongo down");
+
+        pg.Verify(x => x.RollbackAsync(), Times.Once);
+        mongo.Verify(x => x.RollbackAsync(), Times.Never);
+    }
+
+    [Fact]
+    public async Task Manager_error_after_a_failed_open_does_not_hide_the_failure()
+    {
+        var uow = new Mock<IUnitOfWork>();
+        uow.Setup(x => x.OpenTransactionAsync()).ThrowsAsync(new TimeoutException("down"));
+        var manager = new CommandTransactionManager(
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<CommandTransactionManager>.Instance, uow.Object);
+        var command = new Mock<BytLabs.Application.CQS.Commands.ICommandBase>().Object;
+
+        await FluentActions.Awaiting(() => manager.BeforeRequest(command)).Should().ThrowAsync<TimeoutException>();
+        await FluentActions.Awaiting(() => manager.OnRequestError(command, new TimeoutException("down"))).Should().NotThrowAsync();
+        uow.Verify(x => x.RollbackAsync(), Times.Never);
+    }
 }

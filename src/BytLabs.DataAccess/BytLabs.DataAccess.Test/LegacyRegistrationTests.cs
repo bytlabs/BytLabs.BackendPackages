@@ -19,6 +19,11 @@ namespace BytLabs.DataAccess.Test;
 /// </summary>
 public class LegacyRegistrationTests
 {
+    public sealed class LegacyAggregate : BytLabs.Domain.Entities.AggregateRootBase<Guid>
+    {
+        public LegacyAggregate() : base(Guid.NewGuid()) { }
+    }
+
     private sealed class LegacyDbContext(DbContextOptions<LegacyDbContext> options) : DbContext(options);
 
     private static EfDatabaseConfiguration EfConfig() => new()
@@ -77,6 +82,39 @@ public class LegacyRegistrationTests
             .AddMongo("Docs", MongoConfig(useTransactions: false));
 
         HealthCheckNames(services).Should().BeEquivalentTo(new[] { "ef:Primary", "mongo:Docs" });
+    }
+
+    [Fact]
+    public void Legacy_source_does_not_silence_the_guard_for_a_builder_source()
+    {
+        var services = new ServiceCollection();
+        services.AddMongoDatabase(MongoConfig(useTransactions: true));
+        services.AddDataAccess().AddEntityFramework<LegacyDbContext>("Orders", EfConfig(), (o, c) => o.UseSqlite(c));
+
+        FluentActions.Invoking(services.AddDataAccess().Registry.Validate)
+            .Should().Throw<BytLabs.Infrastructure.Exceptions.InfrastructureException>().WithMessage("*AllowNonAtomicMultiSourceCommit*");
+    }
+
+    [Fact]
+    public void Registering_the_same_legacy_repository_twice_is_still_allowed()
+    {
+        var services = new ServiceCollection();
+        services.AddEntityFrameworkDatabase<LegacyDbContext>(EfConfig(), (o, c) => o.UseSqlite(c));
+
+        FluentActions.Invoking(() => services.AddEfRepository<LegacyAggregate, Guid>().AddEfRepository<LegacyAggregate, Guid>())
+            .Should().NotThrow();
+        services.Count(d => d.ServiceType == typeof(IRepository<LegacyAggregate, Guid>)).Should().Be(1);
+    }
+
+    [Fact]
+    public void Legacy_mongo_still_registers_the_health_check_service()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddMongoDatabase(MongoConfig(useTransactions: false));
+
+        using var provider = services.BuildServiceProvider();
+        provider.GetService<HealthCheckService>().Should().NotBeNull();
     }
 
     private static IEnumerable<string> HealthCheckNames(IServiceCollection services)

@@ -41,9 +41,8 @@ public static class ServiceCollectionExtensions
         GuardClause.ArgumentIsNotNull(config, nameof(config));
         GuardClause.ArgumentIsNotNull(configureProvider, nameof(configureProvider));
 
-        // Before data sources existed, an app could call both AddEntityFrameworkDatabase and
-        // AddMongoDatabase; keep that working by committing their transactions one after the other.
-        var builder = services.AddDataAccess().AllowNonAtomicMultiSourceCommit();
+        // Marked legacy: an app may also call AddMongoDatabase, as it always could (see DataSourceRegistry.Validate).
+        var builder = services.AddDataAccess();
         EfRegistration.AddSource<TDbContext>(builder, DefaultSourceName, config, configureProvider, legacy: true);
         return services;
     }
@@ -130,7 +129,11 @@ public static class ServiceCollectionExtensions
                 $"Several Entity Framework data sources are registered; bind '{typeof(TEntity).Name}' with " +
                 "AddDataAccess().AddEntityFramework(name, …).WithRepository<…>().");
 
-        EfRegistration.AddRepository<TEntity, TIdentity>(builder, sources.Count == 1 ? sources[0].Name : null);
+        var sourceName = sources.Count == 1 ? sources[0].Name : null;
+        if (sourceName != null && builder.Registry.FindSourceFor(typeof(TEntity)) == sourceName)
+            return services; // already registered; a repeat call was a no-op before data sources existed
+
+        EfRegistration.AddRepository<TEntity, TIdentity>(builder, sourceName);
         return services;
     }
 }

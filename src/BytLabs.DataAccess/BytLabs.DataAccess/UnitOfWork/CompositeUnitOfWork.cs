@@ -49,18 +49,41 @@ public sealed class CompositeUnitOfWork : IUnitOfWork
         _transactional = _parts.Where(p => p.IsTransactional).ToList();
     }
 
-    /// <summary>Opens a transaction on every transactional source.</summary>
+    // Parts with an open transaction that has not been committed yet. A rollback only touches
+    // these: a part that already committed, or never opened, has nothing to roll back, and asking
+    // it to would throw and hide the error that caused the rollback.
+    private readonly List<IDataSourceUnitOfWork> _pending = new();
+
+    /// <summary>
+    /// Opens a transaction on every transactional source. If one fails to open, the ones already
+    /// opened are rolled back and the original failure is rethrown.
+    /// </summary>
     public async Task OpenTransactionAsync()
     {
         foreach (var part in _transactional)
-            await part.OpenTransactionAsync();
+        {
+            try
+            {
+                await part.OpenTransactionAsync();
+            }
+            catch
+            {
+                await RollbackPendingQuietlyAsync();
+                throw;
+            }
+
+            _pending.Add(part);
+        }
     }
 
     /// <summary>Commits every transactional source, in registration order.</summary>
     public async Task CommitAsync()
     {
         foreach (var part in _transactional)
+        {
             await part.CommitAsync();
+            _pending.Remove(part);
+        }
     }
 
     /// <summary>
@@ -70,7 +93,7 @@ public sealed class CompositeUnitOfWork : IUnitOfWork
     public async Task RollbackAsync()
     {
         Exception? first = null;
-        foreach (var part in _transactional)
+        foreach (var part in _pending.ToList())
         {
             try
             {
@@ -80,10 +103,24 @@ public sealed class CompositeUnitOfWork : IUnitOfWork
             {
                 first ??= ex;
             }
+
+            _pending.Remove(part);
         }
 
         if (first != null)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
+    }
+
+    private async Task RollbackPendingQuietlyAsync()
+    {
+        try
+        {
+            await RollbackAsync();
+        }
+        catch
+        {
+            // The open failure is the error worth reporting; a failed clean-up must not replace it.
+        }
     }
 
     /// <summary>Disposes every part.</summary>
