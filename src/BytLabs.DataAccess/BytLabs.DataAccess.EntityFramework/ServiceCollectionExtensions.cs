@@ -29,7 +29,7 @@ public static class ServiceCollectionExtensions
     /// </param>
     /// <exception cref="InfrastructureException">Thrown when <c>UseTransactions</c> is false.</exception>
     /// <remarks>
-    /// Equivalent to <c>services.AddDataAccess().AddEntityFramework&lt;TDbContext&gt;("Default", config, configureProvider)</c>.
+    /// Equivalent to <c>services.AddDataAccess().AddEntityFramework&lt;TDbContext&gt;("EntityFrameworkDefault", config, configureProvider)</c>.
     /// To register several data sources, use <c>AddDataAccess()</c> directly.
     /// </remarks>
     public static IServiceCollection AddEntityFrameworkDatabase<TDbContext>(
@@ -41,14 +41,17 @@ public static class ServiceCollectionExtensions
         GuardClause.ArgumentIsNotNull(config, nameof(config));
         GuardClause.ArgumentIsNotNull(configureProvider, nameof(configureProvider));
 
-        services.AddDataAccess().AddEntityFramework<TDbContext>(DefaultSourceName, config, configureProvider);
+        // Before data sources existed, an app could call both AddEntityFrameworkDatabase and
+        // AddMongoDatabase; keep that working by committing their transactions one after the other.
+        var builder = services.AddDataAccess().AllowNonAtomicMultiSourceCommit();
+        EfRegistration.AddSource<TDbContext>(builder, DefaultSourceName, config, configureProvider, legacy: true);
         return services;
     }
 
     /// <summary>
     /// The source name the legacy <see cref="AddEntityFrameworkDatabase{TDbContext}"/> registers under.
     /// </summary>
-    public const string DefaultSourceName = "Default";
+    public const string DefaultSourceName = "EntityFrameworkDefault";
 
     /// <summary>
     /// Adds a named Entity Framework data source whose configuration binds from

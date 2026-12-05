@@ -25,7 +25,8 @@ internal static class EfRegistration
         IDataAccessBuilder builder,
         string name,
         EfDatabaseConfiguration config,
-        Action<DbContextOptionsBuilder, string> configureProvider)
+        Action<DbContextOptionsBuilder, string> configureProvider,
+        bool legacy = false)
         where TDbContext : DbContext
     {
         GuardClause.ArgumentIsNotNull(builder, nameof(builder));
@@ -59,6 +60,14 @@ internal static class EfRegistration
             ServiceDescriptor.Scoped<DbContext>(sp => sp.GetRequiredKeyedService<DbContext>(name)),
             ServiceDescriptor.Scoped(sp => sp.GetRequiredKeyedService<TDbContext>(name)),
             ServiceDescriptor.Scoped(sp => (EfUnitOfWork)sp.GetRequiredKeyedService<IDataSourceUnitOfWork>(name)));
+
+        if (legacy)
+        {
+            // AddEntityFrameworkDatabase has always registered the stock DbContext check, named after
+            // the context type. Keep that name so existing health endpoints and probes see no change.
+            services.AddHealthChecks().AddDbContextCheck<TDbContext>();
+            return new EfDataSourceBuilder<TDbContext>(builder, name);
+        }
 
         services.AddHealthChecks().Add(new HealthCheckRegistration(
             $"ef:{name}",

@@ -48,6 +48,21 @@ public class TimeSeriesReadTests(CassandraFixture cassandra)
     }
 
     [Fact, Trait("Category", "Cassandra")]
+    public async Task Range_end_with_sub_millisecond_ticks_includes_point_just_before_it()
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "r_day");
+        var device = Guid.NewGuid();
+        // Stored as Day1+10h exactly; the query ends 0.5 ms later, so the point is inside [From, To).
+        var point = Day1.AddHours(10).AddTicks(3_000);
+        await SeedAsync(h, device, [point]);
+
+        var items = (await AllPagesAsync(h, device, new TimeSeriesQuery(Day1, Day1.AddHours(10).AddTicks(5_000))))
+            .SelectMany(p => p.Items).ToList();
+
+        items.Should().ContainSingle().Which.Timestamp.Should().Be(Day1.AddHours(10));
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
     public async Task Range_oldest_first_returns_ascending()
     {
         using var h = await TimeSeriesHarness.CreateAsync(cassandra, "r_day");

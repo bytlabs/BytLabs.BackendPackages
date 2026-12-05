@@ -140,6 +140,16 @@ public sealed class TimeSeriesTableMap<TPoint, TKey> : ITimeSeriesTableDefinitio
         return new DateTimeOffset(ticks - ticks % TimeSpan.TicksPerMillisecond, TimeSpan.Zero);
     }
 
+    /// <summary>
+    /// An exclusive upper bound in stored precision: UTC, rounded <b>up</b> to the millisecond, so a
+    /// point stored truncated just below a sub-millisecond bound is still inside the range.
+    /// </summary>
+    public static DateTimeOffset NormalizeExclusiveUpperBound(DateTimeOffset value)
+    {
+        var truncated = NormalizeTimestamp(value);
+        return truncated.UtcTicks == value.UtcTicks ? truncated : truncated.AddMilliseconds(1);
+    }
+
     /// <inheritdoc />
     public string CreateTableCql(string keyspace)
     {

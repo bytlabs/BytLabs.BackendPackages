@@ -36,14 +36,14 @@ namespace BytLabs.DataAccess.MongoDB
         /// <summary>
         /// The source name the legacy <see cref="AddMongoDatabase"/> registers under.
         /// </summary>
-        public const string DefaultSourceName = "Default";
+        public const string DefaultSourceName = "MongoDefault";
 
         /// <summary>
         /// Registers a single MongoDB data source (database-per-tenant, BSON conventions, unit of work,
         /// command transactions when <c>UseTransactions</c> is true).
         /// </summary>
         /// <remarks>
-        /// Equivalent to <c>services.AddDataAccess().AddMongo("Default", config)</c>. To register several
+        /// Equivalent to <c>services.AddDataAccess().AddMongo("MongoDefault", config)</c>. To register several
         /// data sources, use <c>AddDataAccess()</c> directly.
         /// </remarks>
         public static IServiceCollection AddMongoDatabase(this IServiceCollection service,
@@ -51,7 +51,8 @@ namespace BytLabs.DataAccess.MongoDB
         {
             GuardClause.ArgumentIsNotNull(config, nameof(config));
 
-            service.AddDataAccess().AddMongo(DefaultSourceName, config);
+            // See AddEntityFrameworkDatabase: an app may also call it, so both may be transactional.
+            AddMongoSource(service.AddDataAccess().AllowNonAtomicMultiSourceCommit(), DefaultSourceName, config, legacy: true);
             return service;
         }
 
@@ -88,6 +89,9 @@ namespace BytLabs.DataAccess.MongoDB
         /// immediately and are never rolled back.
         /// </remarks>
         public static MongoDataSourceBuilder AddMongo(this IDataAccessBuilder builder, string name, MongoDatabaseConfiguration config)
+            => AddMongoSource(builder, name, config, legacy: false);
+
+        private static MongoDataSourceBuilder AddMongoSource(IDataAccessBuilder builder, string name, MongoDatabaseConfiguration config, bool legacy)
         {
             GuardClause.ArgumentIsNotNull(builder, nameof(builder));
             GuardClause.ArgumentIsNotNull(name, nameof(name));
@@ -106,7 +110,7 @@ namespace BytLabs.DataAccess.MongoDB
 
             builder.RegisterDataSourceCore(new DataSourceDescriptor(name, MongoProvider, config.UseTransactions), config);
 
-            RegisterMongoDbServices(builder, name, config);
+            RegisterMongoDbServices(builder, name, config, legacy);
 
             return new MongoDataSourceBuilder(builder, name);
         }
@@ -269,7 +273,7 @@ namespace BytLabs.DataAccess.MongoDB
             });
         }
 
-        private static void RegisterMongoDbServices(IDataAccessBuilder builder, string name, MongoDatabaseConfiguration config)
+        private static void RegisterMongoDbServices(IDataAccessBuilder builder, string name, MongoDatabaseConfiguration config, bool legacy)
         {
             var service = builder.Services;
 
@@ -305,6 +309,11 @@ namespace BytLabs.DataAccess.MongoDB
                 ServiceDescriptor.Singleton(sp => sp.GetRequiredKeyedService<MongoDatabaseFactory>(name)),
                 ServiceDescriptor.Scoped(sp => sp.GetRequiredKeyedService<IMongoDatabase>(name)),
                 ServiceDescriptor.Scoped(sp => (MongoUnitOfWork)sp.GetRequiredKeyedService<IDataSourceUnitOfWork>(name)));
+
+            // AddMongoDatabase never registered a health check; adding one now could turn an
+            // existing /health endpoint unhealthy on upgrade, so only named sources get it.
+            if (legacy)
+                return;
 
             service.AddHealthChecks().Add(new HealthCheckRegistration(
                 $"mongo:{name}",
