@@ -112,7 +112,10 @@ services.AddDataAccess(configuration)                  // binds DataSources:{nam
   `AddEntityFrameworkDatabase<A>` plus `AddEntityFramework<B>("x")`): with two EF sources the
   un-keyed `DbContext` / `A` aliases are removed, so code and health checks that inject them
   un-keyed stop resolving. Move both to the builder instead.
-- Health checks: builder sources get `ef:{name}`, `mongo:{name}`, `cassandra:{name}`. The legacy
+- Health checks: builder sources get `ef:{name}`, `mongo:{name}`, `cassandra:{name}`, tagged
+  `ready` (served on `/readyz` by BytLabs.Observability), not `health` (`/healthz`, liveness): a
+  database outage takes the instance out of rotation instead of getting it restarted. They check
+  every configured tenant, so they need no `Tenant` header. The legacy
   `AddEntityFrameworkDatabase` keeps its check named after the DbContext type, and the legacy
   `AddMongoDatabase` still adds no check, exactly as before.
 

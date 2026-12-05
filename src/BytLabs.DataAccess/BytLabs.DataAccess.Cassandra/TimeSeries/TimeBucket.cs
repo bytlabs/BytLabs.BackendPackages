@@ -40,6 +40,24 @@ public static class TimeBucketMath
     /// <summary>The start of the bucket before the one starting at <paramref name="bucketStart"/>.</summary>
     public static DateTimeOffset Previous(DateTimeOffset bucketStart, TimeBucket bucket) => Step(bucketStart, bucket, -1);
 
+    /// <summary>
+    /// Steps one bucket forward (<paramref name="direction"/> 1) or back (-1). Returns false when
+    /// that would leave the range <see cref="DateTimeOffset"/> can represent.
+    /// </summary>
+    public static bool TryStep(DateTimeOffset bucketStart, TimeBucket bucket, int direction, out DateTimeOffset next)
+    {
+        try
+        {
+            next = Step(bucketStart, bucket, direction);
+            return true;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            next = bucketStart;
+            return false;
+        }
+    }
+
     private static DateTimeOffset Step(DateTimeOffset bucketStart, TimeBucket bucket, int direction)
     {
         var start = Floor(bucketStart, bucket);

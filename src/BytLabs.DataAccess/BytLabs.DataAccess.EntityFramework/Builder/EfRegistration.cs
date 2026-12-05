@@ -76,7 +76,7 @@ internal static class EfRegistration
                 sp.GetRequiredKeyedService<EfDatabaseFactory<TDbContext>>(name),
                 name),
             failureStatus: null,
-            tags: EfHealthChecks.Tags));
+            tags: EfHealthChecks.DataSourceTags));
 
         return new EfDataSourceBuilder<TDbContext>(builder, name);
     }

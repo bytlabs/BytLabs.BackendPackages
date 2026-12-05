@@ -7,20 +7,27 @@ namespace BytLabs.DataAccess.Cassandra.TimeSeries;
 /// Where a range read stopped: the bucket to continue in and, when the bucket was cut mid-way,
 /// the driver's paging state inside it. Opaque to callers; valid only for the query that produced it.
 /// </summary>
-internal sealed record ContinuationToken(DateTimeOffset BucketStart, string? PagingState)
+internal sealed record ContinuationToken(DateTimeOffset BucketStart, string? PagingState, bool NewestFirst)
 {
-    private sealed record Wire([property: JsonPropertyName("b")] long Bucket, [property: JsonPropertyName("p")] string? Paging);
+    private sealed record Wire(
+        [property: JsonPropertyName("b")] long Bucket,
+        [property: JsonPropertyName("p")] string? Paging,
+        [property: JsonPropertyName("o")] string? Order);
 
-    /// <summary>base64url of <c>{"b":&lt;unix ms&gt;,"p":"&lt;base64 paging state&gt;"}</c>.</summary>
+    /// <summary>
+    /// base64url of <c>{"b":&lt;unix ms&gt;,"p":"&lt;base64 paging state&gt;","o":"n|o"}</c>. The order is
+    /// part of the token because a paging state is only valid for the statement that produced it:
+    /// replayed against the other sort order it silently returns the wrong rows.
+    /// </summary>
     public string Encode()
     {
-        var json = JsonSerializer.SerializeToUtf8Bytes(new Wire(BucketStart.ToUnixTimeMilliseconds(), PagingState));
+        var json = JsonSerializer.SerializeToUtf8Bytes(new Wire(BucketStart.ToUnixTimeMilliseconds(), PagingState, NewestFirst ? "n" : "o"));
         return Convert.ToBase64String(json).TrimEnd('=').Replace('+', '-').Replace('/', '_');
     }
 
-    /// <summary>Parses a token produced by <see cref="Encode"/>.</summary>
-    /// <exception cref="ArgumentException">The token is malformed.</exception>
-    public static ContinuationToken Decode(string token)
+    /// <summary>Parses a token produced by <see cref="Encode"/> for a query in the given order.</summary>
+    /// <exception cref="ArgumentException">The token is malformed or was issued for the other order.</exception>
+    public static ContinuationToken Decode(string token, bool newestFirst)
     {
         try
         {
@@ -28,7 +35,9 @@ internal sealed record ContinuationToken(DateTimeOffset BucketStart, string? Pag
                 ?? throw new FormatException("empty token");
             if (wire.Paging != null)
                 _ = Convert.FromBase64String(wire.Paging);
-            return new ContinuationToken(DateTimeOffset.FromUnixTimeMilliseconds(wire.Bucket), wire.Paging);
+            if (wire.Order != (newestFirst ? "n" : "o"))
+                throw new FormatException("token was issued for the other order");
+            return new ContinuationToken(DateTimeOffset.FromUnixTimeMilliseconds(wire.Bucket), wire.Paging, newestFirst);
         }
         catch (Exception ex) when (ex is FormatException or JsonException or ArgumentException or ArgumentOutOfRangeException)
         {

@@ -325,7 +325,7 @@ namespace BytLabs.DataAccess.MongoDB
                 $"mongo:{name}",
                 sp => new MongoDataSourceHealthCheck(sp.GetRequiredKeyedService<IMongoClient>(name)),
                 failureStatus: null,
-                tags: MongoHealthChecks.Tags));
+                tags: MongoHealthChecks.DataSourceTags));
         }
     }
 }

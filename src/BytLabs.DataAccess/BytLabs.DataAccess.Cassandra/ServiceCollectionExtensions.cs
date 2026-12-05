@@ -23,7 +23,7 @@ public static class ServiceCollectionExtensions
     internal const string Provider = "Cassandra";
 
     /// <summary>Health-check tags of Cassandra sources.</summary>
-    public static readonly string[] HealthCheckTags = ["health", "db", "cassandra"];
+    public static readonly string[] HealthCheckTags = ["ready", "db", "cassandra"];
 
     /// <summary>
     /// Adds a named Cassandra / Amazon Keyspaces data source whose configuration binds from

@@ -19,7 +19,9 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
         GuardClause.ArgumentIsNotNull(key!, nameof(key));
         GuardClause.ArgumentIsNotNull(query, nameof(query));
         query.Validate();
-        var token = query.ContinuationToken == null ? null : ContinuationToken.Decode(query.ContinuationToken);
+        var token = query.ContinuationToken == null
+            ? null
+            : ContinuationToken.Decode(query.ContinuationToken, query.Order == TimeSeriesOrder.NewestFirst);
 
         var (items, next) = await ReadAsync(key, query.From, query.To, query.Order, query.PageSize, token, _options.MaxBucketsPerPage, ct);
         return new TimeSeriesPage<TPoint>(items, next?.Encode());
@@ -86,18 +88,30 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
             if (paging != null)
                 statement.SetPagingState(paging);
 
-            var rows = await session.ExecuteAsync(statement);
+            RowSet rows;
+            try
+            {
+                rows = await session.ExecuteAsync(statement);
+            }
+            catch (Exception ex) when (paging != null && ex is ProtocolErrorException or QueryValidationException or ServerErrorException)
+            {
+                // The paging state came from the caller's token and the server refused it: the
+                // token was tampered with or belongs to another query. That is bad input, not a fault.
+                throw new ArgumentException("Invalid continuation token.", nameof(token), ex);
+            }
             items.AddRange(rows.Select(_map.Materialize));
 
             if (rows.PagingState != null)
-                return (items, new ContinuationToken(cursor, ContinuationToken.EncodePaging(rows.PagingState))); // same bucket continues
+                return (items, new ContinuationToken(cursor, ContinuationToken.EncodePaging(rows.PagingState), newestFirst)); // same bucket continues
 
             paging = null;
             scanned++;
-            cursor = newestFirst ? TimeBucketMath.Previous(cursor, _options.Bucket) : TimeBucketMath.Next(cursor, _options.Bucket);
+            // At the edges of DateTimeOffset there is no further bucket: the walk is over.
+            if (!TimeBucketMath.TryStep(cursor, _options.Bucket, newestFirst ? -1 : 1, out cursor))
+                return (items, null);
         }
 
-        return (items, InRange(cursor) ? new ContinuationToken(cursor, null) : null);
+        return (items, InRange(cursor) ? new ContinuationToken(cursor, null, newestFirst) : null);
     }
 
     private string SelectCql(string keyspace, bool newestFirst)

@@ -155,7 +155,13 @@ public sealed class TimeSeriesTableMap<TPoint, TKey> : ITimeSeriesTableDefinitio
     private static DateTimeOffset RoundUpToMillisecond(DateTimeOffset value)
     {
         var truncated = NormalizeTimestamp(value);
-        return truncated.UtcTicks == value.UtcTicks ? truncated : truncated.AddMilliseconds(1);
+        if (truncated.UtcTicks == value.UtcTicks)
+            return truncated;
+        // Within the last millisecond DateTimeOffset can represent there is no next millisecond;
+        // the truncated value is then the closest bound that does not overflow.
+        return truncated.UtcTicks > DateTimeOffset.MaxValue.UtcTicks - TimeSpan.TicksPerMillisecond
+            ? truncated
+            : truncated.AddMilliseconds(1);
     }
 
     /// <inheritdoc />

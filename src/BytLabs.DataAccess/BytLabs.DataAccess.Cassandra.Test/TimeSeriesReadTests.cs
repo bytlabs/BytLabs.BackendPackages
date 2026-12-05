@@ -76,6 +76,53 @@ public class TimeSeriesReadTests(CassandraFixture cassandra)
     }
 
     [Fact, Trait("Category", "Cassandra")]
+    public async Task Token_reused_with_the_other_order_is_rejected_as_invalid()
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "r_day");
+        var device = Guid.NewGuid();
+        await SeedAsync(h, device, Enumerable.Range(0, 10).Select(i => Day1.AddMinutes(i)));
+        var key = new SensorKey(device, "temp");
+        var page = await h.Repository.QueryRangeAsync(key, new TimeSeriesQuery(Day1, Day1.AddDays(1), PageSize: 3), CancellationToken.None);
+
+        var reuse = () => h.Repository.QueryRangeAsync(key,
+            new TimeSeriesQuery(Day1, Day1.AddDays(1), PageSize: 3, ContinuationToken: page.ContinuationToken, Order: TimeSeriesOrder.OldestFirst),
+            CancellationToken.None);
+
+        await reuse.Should().ThrowAsync<ArgumentException>().WithMessage("Invalid continuation token*");
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task Token_with_corrupted_paging_state_is_rejected_as_invalid()
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "r_day");
+        var device = Guid.NewGuid();
+        await SeedAsync(h, device, Enumerable.Range(0, 10).Select(i => Day1.AddMinutes(i)));
+        var key = new SensorKey(device, "temp");
+        var page = await h.Repository.QueryRangeAsync(key, new TimeSeriesQuery(Day1, Day1.AddDays(1), PageSize: 3), CancellationToken.None);
+        var corrupted = ContinuationTokenTestHelper.CorruptPagingState(page.ContinuationToken!);
+
+        var reuse = () => h.Repository.QueryRangeAsync(key,
+            new TimeSeriesQuery(Day1, Day1.AddDays(1), PageSize: 3, ContinuationToken: corrupted), CancellationToken.None);
+
+        await reuse.Should().ThrowAsync<ArgumentException>().WithMessage("Invalid continuation token*");
+    }
+
+    [Theory, Trait("Category", "Cassandra")]
+    [InlineData(TimeSeriesOrder.NewestFirst)]
+    [InlineData(TimeSeriesOrder.OldestFirst)]
+    public async Task Range_at_the_edges_of_time_terminates_without_error(TimeSeriesOrder order)
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "r_day");
+        var device = Guid.NewGuid();
+
+        var start = await AllPagesAsync(h, device, new TimeSeriesQuery(DateTimeOffset.MinValue, DateTimeOffset.MinValue.AddDays(2), Order: order));
+        var end = await AllPagesAsync(h, device, new TimeSeriesQuery(DateTimeOffset.MaxValue.AddDays(-2), DateTimeOffset.MaxValue, Order: order));
+
+        start.SelectMany(p => p.Items).Should().BeEmpty();
+        end.SelectMany(p => p.Items).Should().BeEmpty();
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
     public async Task Range_oldest_first_returns_ascending()
     {
         using var h = await TimeSeriesHarness.CreateAsync(cassandra, "r_day");

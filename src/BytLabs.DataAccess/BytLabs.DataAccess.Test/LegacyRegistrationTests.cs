@@ -117,6 +117,21 @@ public class LegacyRegistrationTests
         provider.GetService<HealthCheckService>().Should().NotBeNull();
     }
 
+    [Fact]
+    public void Named_source_checks_are_readiness_checks_not_liveness_checks()
+    {
+        // BytLabs.Observability serves "health"-tagged checks on /healthz (liveness) and "ready" on
+        // /readyz. A database outage must make the pod not-ready, not get it restarted.
+        var services = new ServiceCollection();
+        services.AddDataAccess()
+            .AddEntityFramework<LegacyDbContext>("Primary", EfConfig(), (o, c) => o.UseSqlite(c))
+            .AddMongo("Docs", MongoConfig(useTransactions: false));
+
+        using var provider = services.BuildServiceProvider();
+        var registrations = provider.GetRequiredService<IOptions<HealthCheckServiceOptions>>().Value.Registrations;
+        registrations.Should().OnlyContain(r => r.Tags.Contains("ready") && !r.Tags.Contains("health"));
+    }
+
     private static IEnumerable<string> HealthCheckNames(IServiceCollection services)
     {
         using var provider = services.BuildServiceProvider();

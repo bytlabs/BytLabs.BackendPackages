@@ -129,7 +129,7 @@ the command does not duplicate telemetry. There is no two-phase commit.
 `MaxBucketsPerPage` partitions (default 48). If it reaches that limit before the page is full it
 returns what it has — **possibly an empty page** — with a continuation token. Keep calling with the
 token **while `HasMore` is true**; stop when it is `false`. The token is opaque and valid only for the
-query that produced it; a malformed token throws `ArgumentException`.
+query that produced it; a malformed or tampered token, or one replayed with the other `Order`, throws `ArgumentException`.
 
 `LatestAsync(key, count, since)` searches back at most `MaxLookback` (default 30 days), or only to
 `since` when that is later, and returns fewer than `count` rather than scanning further.
@@ -148,7 +148,7 @@ query that produced it; a malformed token throws `ArgumentException`.
 
 ## Health check
 
-`cassandra:{name}` runs `SELECT now() FROM system.local` (tags `health`, `db`, `cassandra`).
+`cassandra:{name}` runs `SELECT now() FROM system.local` (tags `ready`, `db`, `cassandra`): a readiness check on `/readyz`, so a Cassandra outage takes the instance out of rotation rather than getting it restarted by a liveness probe.
 
 ## Related packages
 - [BytLabs.DataAccess](BytLabs.DataAccess.md) — the multiple-data-sources builder and composite unit of work.
