@@ -35,7 +35,7 @@ Packages are versioned together. With central package management, set one versio
 ```xml
 <PropertyGroup>
   <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
-  <BytLabsPackageVersion>4.2.0</BytLabsPackageVersion>
+  <BytLabsPackageVersion>5.4.0</BytLabsPackageVersion>
 </PropertyGroup>
 <ItemGroup>
   <PackageVersion Include="BytLabs.Domain"             Version="$(BytLabsPackageVersion)" />
@@ -50,6 +50,10 @@ Packages are versioned together. With central package management, set one versio
 Reference each package from the project that needs it (Domain → `BytLabs.Domain`, Application →
 `BytLabs.Application`, Infrastructure → `BytLabs.DataAccess.MongoDB`, Api → `BytLabs.Api` +
 `BytLabs.Api.Graphql`).
+
+Storing time series (positions, sensor readings) as well? Add `BytLabs.DataAccess.Cassandra` to the
+Infrastructure project and register both stores with `services.AddDataAccess(...)` — see
+[Multiple data sources](libraries/BytLabs.DataAccess.md#multiple-data-sources).
 
 ---
 

@@ -111,6 +111,11 @@ during a transient outage.
 | Ready | `AddCheckForReady<T>` | Can it serve traffic? Dependencies belong here. |
 | Startup | `AddCheckForStartup<T>` | Has one-time init finished? |
 
+Data sources registered through `AddDataAccess` (5.4.0+) add their own checks — `ef:{name}`,
+`mongo:{name}`, `cassandra:{name}` — tagged `ready`, so they appear on `/readyz` and never on
+`/healthz`. They probe every configured tenant and need no `Tenant` header. Do not add a second
+database check to liveness.
+
 ### What you get for free
 
 Do not re-implement these:

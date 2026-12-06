@@ -3,13 +3,14 @@
 **A batteries-included foundation for building consistent .NET microservices.**
 
 BytLabs Backend Packages is a curated set of .NET libraries that encode one opinionated, production-ready
-way to build a service — Domain-Driven Design, CQRS, MongoDB persistence, multitenancy, GraphQL, and
-observability — so every microservice across an organization looks and behaves the same. Wire up a new
+way to build a service — Domain-Driven Design, CQRS, MongoDB or Postgres persistence, Cassandra time
+series, multitenancy, GraphQL, and observability — so every microservice across an organization looks and behaves the same. Wire up a new
 service in minutes and spend your time on business logic, not plumbing.
 
 [![.NET](https://img.shields.io/badge/.NET-8.0-512BD4)](https://dotnet.microsoft.com/)
 [![GraphQL](https://img.shields.io/badge/GraphQL-HotChocolate%2014-E10098)](https://chillicream.com/docs/hotchocolate)
 [![MongoDB](https://img.shields.io/badge/MongoDB-%E2%89%A5%204.2-47A248)](https://www.mongodb.com/)
+[![Cassandra](https://img.shields.io/badge/Cassandra%20%7C%20Keyspaces-time%20series-1287B1)](docs/libraries/BytLabs.DataAccess.Cassandra.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](#license)
 
 ---
@@ -33,7 +34,9 @@ domain patterns, and common security practices** — onboarding and maintenance 
 
 - 🎯 **Domain-Driven Design** — aggregates, entities, value objects, domain events, soft-delete, audit, business rules.
 - ⚡ **CQRS** — commands/queries on MediatR with automatic FluentValidation and logging pipelines.
-- 🗄️ **MongoDB data access** — generic repository, unit-of-work, transactions, and a dynamic-data query engine.
+- 🗄️ **MongoDB / EF Core data access** — generic repository, unit-of-work, transactions, and a dynamic-data query engine.
+- 🔀 **Multiple data sources** — one fluent `AddDataAccess` builder puts each repository on its own named store (e.g. orders on Postgres, telemetry on Cassandra), with one transactional source per command.
+- 📈 **Time series on Cassandra / Amazon Keyspaces** — `ITimeSeriesRepository` with keyspace per tenant, bucketed partitions, TTL retention, idempotent batch appends and paged range reads.
 - 🏢 **Multitenancy** — request-scoped tenant resolution with transparent **database-per-tenant** isolation.
 - 🚀 **GraphQL API** — HotChocolate with BytLabs defaults: mutation conventions, typed errors, authorization, projections/filtering/sorting.
 - 📊 **Observability** — Serilog + OpenTelemetry (logs, metrics, traces) and liveness/readiness/startup health checks.
@@ -56,7 +59,7 @@ flowchart TB
     API["API — BytLabs.Api, BytLabs.Api.Graphql<br/>GraphQL endpoints, host, typed errors"]
     APP["Application — BytLabs.Application<br/>commands, queries, handlers, validation"]
     DOM["Domain — BytLabs.Domain (+ BytLabs.States.Domain)<br/>aggregates, value objects, events, rules"]
-    INF["Infrastructure — BytLabs.DataAccess, BytLabs.DataAccess.MongoDB<br/>MongoDB persistence and DI wiring"]
+    INF["Infrastructure — BytLabs.DataAccess(.MongoDB | .EntityFramework | .Cassandra)<br/>persistence, multiple data sources, DI wiring"]
     CC["Cross-cutting — BytLabs.Multitenancy, BytLabs.Observability"]
 
     API --> APP
@@ -114,7 +117,8 @@ focused how-to doc. Copy it, rename, and build your domain.
 
 ### Option B — Add the packages to an existing service
 
-Requirements: **.NET 8 SDK**, **MongoDB ≥ 4.2** (the MongoDB driver is 3.x), and an OpenTelemetry
+Requirements: **.NET 8 SDK**, **MongoDB ≥ 4.2** (the MongoDB driver is 3.x) or a database EF Core
+supports, **Apache Cassandra 4+ or Amazon Keyspaces** if you store time series, and an OpenTelemetry
 collector if you want to export telemetry.
 
 Packages are versioned together. With central package management (`Directory.Packages.props`):
@@ -122,13 +126,15 @@ Packages are versioned together. With central package management (`Directory.Pac
 ```xml
 <PropertyGroup>
   <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
-  <BytLabsPackageVersion>4.2.0</BytLabsPackageVersion>
+  <BytLabsPackageVersion>5.4.0</BytLabsPackageVersion>
 </PropertyGroup>
 <ItemGroup>
   <PackageVersion Include="BytLabs.Domain"             Version="$(BytLabsPackageVersion)" />
   <PackageVersion Include="BytLabs.Application"        Version="$(BytLabsPackageVersion)" />
   <PackageVersion Include="BytLabs.DataAccess"         Version="$(BytLabsPackageVersion)" />
   <PackageVersion Include="BytLabs.DataAccess.MongoDB" Version="$(BytLabsPackageVersion)" />
+  <!-- optional: time series on Cassandra / Amazon Keyspaces -->
+  <PackageVersion Include="BytLabs.DataAccess.Cassandra" Version="$(BytLabsPackageVersion)" />
   <PackageVersion Include="BytLabs.Api"               Version="$(BytLabsPackageVersion)" />
   <PackageVersion Include="BytLabs.Api.Graphql"       Version="$(BytLabsPackageVersion)" />
 </ItemGroup>
@@ -143,8 +149,8 @@ Install the BytLabs plugin so Claude Code knows these packages:
 /plugin install bytlabs
 ```
 
-It adds skills for service setup, domain modelling, CQRS, data access, GraphQL and cross-cutting
-concerns, and looks up exact API signatures from the package version your service actually
+It adds skills for service setup, domain modelling, CQRS, data access (including multiple data
+sources and Cassandra time series), GraphQL and cross-cutting concerns, and looks up exact API signatures from the package version your service actually
 references.
 
 That last part works because every package ships its own documentation: from **5.2.0** each
@@ -186,6 +192,22 @@ services.AddAutoMapper(typeof(ProductMappingProfile));
 services.AddMongoDatabase(config.GetConfiguration<MongoDatabaseConfiguration>())
     .AddMongoRepository<Product, Guid>();
 ```
+
+**2b. Two stores in one service** *(5.4.0+)* — aggregates on Postgres, telemetry on Cassandra:
+
+```csharp
+services.AddDataAccess(config)                              // binds DataSources:{name}
+    .AddEntityFramework<AppDbContext>("Primary", (o, conn) => o.UseNpgsql(conn))
+        .WithRepository<Order, Guid>()
+    .AddCassandra("Telemetry")
+        .WithTimeSeries<VehiclePosition, VehicleSeriesKey>(ts => ts
+            .Table("vehicle_positions").Bucket(TimeBucket.Day).Ttl(TimeSpan.FromDays(180)));
+```
+
+Handlers inject `IRepository<Order, Guid>` and `ITimeSeriesRepository<VehiclePosition, VehicleSeriesKey>`
+as usual. Only one source joins the command transaction; Cassandra writes are idempotent and are not
+rolled back with it. See [Multiple data sources](docs/libraries/BytLabs.DataAccess.md#multiple-data-sources)
+and [BytLabs.DataAccess.Cassandra](docs/libraries/BytLabs.DataAccess.Cassandra.md).
 
 **3. A feature** — aggregate → command → handler:
 
@@ -257,6 +279,8 @@ docfx docfx.json --serve
 
 - All BytLabs packages share a single version (`BytLabsPackageVersion`) — upgrade them together.
 - Targets **.NET 8**. Requires **MongoDB ≥ 4.2** (MongoDB.Driver 3.x), **HotChocolate 14**.
+- `BytLabs.DataAccess.Cassandra` uses the DataStax C# driver 3.x; tested against **Apache Cassandra 5**.
+  Amazon Keyspaces works with service-specific credentials (SigV4 is not supported).
 
 ## Support
 
