@@ -109,6 +109,15 @@ internal class CommandTransactionManager(
         Exception error,
         CancellationToken cancellationToken = default)
     {
+        // BeforeRequest failed before this command was pushed (e.g. the transaction could not be
+        // opened). Nothing was started for it, so there is nothing to undo; popping here would
+        // throw and replace the real failure.
+        if (_activeCommands.Count == 0 || !ReferenceEquals(_activeCommands.Peek(), command))
+        {
+            logger.LogTrace("Transaction was not started. Error {EMessage}", error.Message);
+            return;
+        }
+
         _activeCommands.Pop();
         if (_activeCommands.Count == 0)
         {

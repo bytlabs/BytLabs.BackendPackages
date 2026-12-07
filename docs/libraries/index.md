@@ -15,9 +15,10 @@ provides and how to use it, with code examples. Packages are versioned together 
 ### Data access
 | Package | What it gives you |
 |---------|-------------------|
-| [BytLabs.DataAccess](BytLabs.DataAccess.md) | Provider-agnostic unit-of-work, command transactions, domain-event dispatch decorator |
+| [BytLabs.DataAccess](BytLabs.DataAccess.md) | Provider-agnostic unit-of-work, command transactions, domain-event dispatch decorator, multiple-data-sources builder |
 | [BytLabs.DataAccess.MongoDB](BytLabs.DataAccess.MongoDB.md) | MongoDB `IRepository`, per-tenant database, BSON setup, dynamic-data query helpers, health checks |
 | [BytLabs.DataAccess.EntityFramework](BytLabs.DataAccess.EntityFramework.md) | EF Core `IRepository`, config-driven per-tenant DbContext, unit of work, model helpers, health check |
+| [BytLabs.DataAccess.Cassandra](BytLabs.DataAccess.Cassandra.md) | Cassandra / Amazon Keyspaces `ITimeSeriesRepository`: keyspace per tenant, bucketed partitions, idempotent appends, paged range reads |
 
 ### API / hosting
 | Package | What it gives you |
@@ -54,6 +55,8 @@ flowchart LR
     Mongo --> MT[BytLabs.Multitenancy]
     Ef[BytLabs.DataAccess.EntityFramework] --> DataAccess
     Ef --> MT
+    Cass[BytLabs.DataAccess.Cassandra] --> DataAccess
+    Cass --> MT
     Gql[BytLabs.Api.Graphql] --> App
     Gql --> Domain
     Api[BytLabs.Api] --> App

@@ -83,11 +83,12 @@ Directory names in the cache are these, lowercased.
 
 | PackageId | Contains |
 |---|---|
-| `BytLabs.Domain` | `Entity<TId>`, `AggregateRootBase<TId>`, `ValueObject`, domain events, `ISoftDeletable`, `IAuditable`, `IHaveDynamicData`, `BusinessRule<T>` |
-| `BytLabs.Application` | `ICommand`, `IQuery`, handlers, `IRepository<,>`, `IUnitOfWork`, `AddCQS`, user context, dynamic-data filter inputs |
-| `BytLabs.DataAccess` | `DatabaseConfiguration`, `AddDatabase<TConfig>`, `UnitOfWorkFactory`, transaction and domain-event decorators |
-| `BytLabs.DataAccess.MongoDB` | `AddMongoDatabase`, `AddMongoRepository<,>`, `MongoDatabaseConfiguration`, dynamic-data filter extensions |
-| `BytLabs.DataAccess.EntityFramework` | `AddEntityFrameworkDatabase<TDbContext>`, `AddEfRepository<,>`, `EfDatabaseConfiguration` |
+| `BytLabs.Domain` | `Entity<TId>`, `AggregateRootBase<TId>`, `ValueObject`, domain events, `ISoftDeletable`, `IAuditable`, `IHaveDynamicData`, `BusinessRule<T>`, `ITimeSeriesPoint<TSeriesKey>` |
+| `BytLabs.Application` | `ICommand`, `IQuery`, handlers, `IRepository<,>`, `IUnitOfWork`, `AddCQS`, user context, dynamic-data filter inputs, `ITimeSeriesRepository<,>`, `TimeSeriesQuery`, `TimeSeriesPage<T>` |
+| `BytLabs.DataAccess` | `DatabaseConfiguration`, `AddDatabase<TConfig>`, `UnitOfWorkFactory`, transaction and domain-event decorators, `AddDataAccess`, `IDataAccessBuilder`, `CompositeUnitOfWork` |
+| `BytLabs.DataAccess.MongoDB` | `AddMongoDatabase`, `AddMongoRepository<,>`, `AddMongo(name)`, `MongoDatabaseConfiguration`, dynamic-data filter extensions |
+| `BytLabs.DataAccess.EntityFramework` | `AddEntityFrameworkDatabase<TDbContext>`, `AddEfRepository<,>`, `AddEntityFramework<TDbContext>(name, …)`, `EfDatabaseConfiguration` |
+| `BytLabs.DataAccess.Cassandra` | `AddCassandra(name)`, `WithTimeSeries<,>`, `TimeSeriesOptionsBuilder`, `TimeBucket`, `CassandraDatabaseConfiguration`, `ICassandraSchemaManager` |
 | `BytLabs.Api` | `ApiServiceBuilder`, `ApiBuilderSteps`, `GetConfiguration<T>()`, tenant and user-context resolvers |
 | `BytLabs.Api.Graphql` | `AddGraphQLService`, `AddCommandType<T>`, `AddDtoType<T>`, `DtoType<T>`, typed error results |
 | `BytLabs.Multitenancy` | `TenantId`, `ITenantIdProvider`, `ITenantIdResolver`, `MultitenancyBuilder`, `AddMultitenancy` |

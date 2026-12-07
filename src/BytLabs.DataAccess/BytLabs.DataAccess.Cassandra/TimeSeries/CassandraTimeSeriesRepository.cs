@@ -1,0 +1,153 @@
+using BytLabs.Application.DataAccess.TimeSeries;
+using BytLabs.DataAccess.Cassandra.Configuration;
+using BytLabs.DataAccess.Cassandra.Session;
+using BytLabs.DataAccess.Cassandra.Tenancy;
+using BytLabs.Domain.TimeSeries;
+using Cassandra;
+using GuardClauses;
+
+namespace BytLabs.DataAccess.Cassandra.TimeSeries;
+
+/// <summary>
+/// Cassandra / Amazon Keyspaces implementation of <see cref="ITimeSeriesRepository{TPoint,TSeriesKey}"/>.
+/// </summary>
+/// <remarks>
+/// <list type="bullet">
+/// <item><description>Each tenant has its own keyspace, resolved per call from the current tenant;
+/// a tenant outside the source's allow-list is rejected.</description></item>
+/// <item><description>Appends are upserts of <c>(series, bucket, ts[, discriminator])</c>, so retries
+/// never duplicate. Timestamps are stored in UTC, truncated to the millisecond.</description></item>
+/// <item><description>Writes are sent immediately; they take no part in, and are not rolled back with,
+/// the command transaction of a transactional data source.</description></item>
+/// </list>
+/// </remarks>
+public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeSeriesRepository<TPoint, TKey>
+    where TPoint : ITimeSeriesPoint<TKey>
+{
+    private readonly CassandraSessionFactory _sessions;
+    private readonly PreparedStatementCache _statements;
+    private readonly CassandraKeyspaceResolver _keyspaces;
+    private readonly TimeSeriesTableMap<TPoint, TKey> _map;
+    private readonly TimeSeriesOptions _options;
+    private readonly CassandraDatabaseConfiguration _config;
+    private readonly string _columnList;
+    private readonly string _placeholders;
+
+    /// <summary>Initializes the repository.</summary>
+    public CassandraTimeSeriesRepository(
+        CassandraSessionFactory sessions,
+        PreparedStatementCache statements,
+        CassandraKeyspaceResolver keyspaces,
+        TimeSeriesTableMap<TPoint, TKey> map,
+        TimeSeriesOptions options,
+        CassandraDatabaseConfiguration config)
+    {
+        GuardClause.ArgumentIsNotNull(sessions, nameof(sessions));
+        GuardClause.ArgumentIsNotNull(statements, nameof(statements));
+        GuardClause.ArgumentIsNotNull(keyspaces, nameof(keyspaces));
+        GuardClause.ArgumentIsNotNull(map, nameof(map));
+        GuardClause.ArgumentIsNotNull(options, nameof(options));
+        GuardClause.ArgumentIsNotNull(config, nameof(config));
+        _sessions = sessions;
+        _statements = statements;
+        _keyspaces = keyspaces;
+        _map = map;
+        _options = options;
+        _config = config;
+        _columnList = string.Join(", ", map.Columns);
+        _placeholders = string.Join(", ", map.Columns.Select(_ => "?"));
+    }
+
+    /// <inheritdoc />
+    public async Task AppendAsync(TPoint point, CancellationToken ct)
+    {
+        GuardClause.ArgumentIsNotNull(point!, nameof(point));
+        ct.ThrowIfCancellationRequested();
+
+        var insert = await _statements.GetAsync(InsertCql(_keyspaces.ResolveCurrent()));
+        var statement = Bind(insert, point)
+            .SetConsistencyLevel(_sessions.Consistency)
+            .SetIdempotence(true);
+        await _sessions.GetSession().ExecuteAsync(statement);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Points are grouped by partition <c>(series, bucket)</c>; each group is sent as unlogged batches
+    /// of at most <c>MaxBatchSize</c> statements, with at most <c>MaxConcurrentWrites</c> batches in
+    /// flight. If a batch fails, the others still complete and the first failure is rethrown.
+    /// </remarks>
+    public async Task AppendBatchAsync(IReadOnlyCollection<TPoint> points, CancellationToken ct)
+    {
+        GuardClause.ArgumentIsNotNull(points, nameof(points));
+        if (points.Count == 0)
+            return;
+        ct.ThrowIfCancellationRequested();
+
+        var insert = await _statements.GetAsync(InsertCql(_keyspaces.ResolveCurrent()));
+        var session = _sessions.GetSession();
+        var maxBatch = Math.Max(1, _config.MaxBatchSize);
+
+        var batches = points
+            .GroupBy(PartitionOf, PartitionComparer.Instance)
+            .SelectMany(group => group.Chunk(maxBatch))
+            .Select(chunk =>
+            {
+                var batch = new BatchStatement().SetBatchType(BatchType.Unlogged);
+                foreach (var point in chunk)
+                    batch.Add(Bind(insert, point));
+                batch.SetConsistencyLevel(_sessions.Consistency);
+                batch.SetIdempotence(true);
+                return batch;
+            })
+            .ToList();
+
+        using var gate = new SemaphoreSlim(Math.Max(1, _config.MaxConcurrentWrites));
+        var writes = batches.Select(async batch =>
+        {
+            await gate.WaitAsync(ct);
+            try
+            {
+                await session.ExecuteAsync(batch);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }).ToList();
+
+        await Task.WhenAll(writes);
+    }
+
+    private string InsertCql(string keyspace)
+        => $"INSERT INTO {keyspace}.{_options.Table} ({_columnList}) VALUES ({_placeholders})"
+           + (_options.Ttl is { } ? " USING TTL ?" : string.Empty);
+
+    private BoundStatement Bind(PreparedStatement insert, TPoint point)
+    {
+        var values = _map.RowValues(point);
+        if (_options.Ttl is { } ttl)
+            values = values.Append((int)Math.Max(1, ttl.TotalSeconds)).ToArray();
+        return insert.Bind(values);
+    }
+
+    private object?[] PartitionOf(TPoint point)
+        => _map.KeyValues(point.SeriesKey)
+            .Append(TimeBucketMath.Floor(point.Timestamp, _options.Bucket))
+            .ToArray();
+
+    private sealed class PartitionComparer : IEqualityComparer<object?[]>
+    {
+        public static readonly PartitionComparer Instance = new();
+
+        public bool Equals(object?[]? x, object?[]? y) => x != null && y != null && x.SequenceEqual(y);
+
+        public int GetHashCode(object?[] obj)
+        {
+            var hash = new HashCode();
+            foreach (var value in obj)
+                hash.Add(value);
+            return hash.ToHashCode();
+        }
+    }
+}

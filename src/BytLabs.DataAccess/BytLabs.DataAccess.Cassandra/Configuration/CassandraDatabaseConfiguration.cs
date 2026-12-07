@@ -1,0 +1,138 @@
+namespace BytLabs.DataAccess.Cassandra.Configuration;
+
+/// <summary>Which server family a Cassandra data source talks to.</summary>
+public enum CassandraFlavor
+{
+    /// <summary>Apache Cassandra (self-hosted, docker).</summary>
+    Cassandra,
+
+    /// <summary>Amazon Keyspaces (for Apache Cassandra): TLS on port 9142, asynchronous DDL.</summary>
+    Keyspaces
+}
+
+/// <summary>How the driver authenticates.</summary>
+public enum CassandraAuthMode
+{
+    /// <summary>No authentication (local docker).</summary>
+    None,
+
+    /// <summary>Username and password; on Keyspaces, service-specific credentials.</summary>
+    UsernamePassword,
+
+    /// <summary>AWS Signature V4. Not available for the C# driver; see the library docs.</summary>
+    AwsSigV4
+}
+
+/// <summary>
+/// Configuration of one Cassandra / Amazon Keyspaces data source. Bound from
+/// <c>DataSources:{name}</c> by default.
+/// </summary>
+/// <remarks>
+/// A Cassandra source is never transactional: <see cref="DatabaseConfiguration.UseTransactions"/>
+/// defaults to <c>false</c> here and <c>AddCassandra</c> rejects <c>true</c>.
+/// </remarks>
+public class CassandraDatabaseConfiguration : DatabaseConfiguration
+{
+    /// <summary>Initializes the configuration with <c>UseTransactions = false</c>.</summary>
+    public CassandraDatabaseConfiguration()
+    {
+        UseTransactions = false;
+    }
+
+    /// <summary>Contact points (host names or IPs). Keyspaces: <c>cassandra.&lt;region&gt;.amazonaws.com</c>.</summary>
+    public List<string> ContactPoints { get; set; } = new();
+
+    /// <summary>Native protocol port: 9042 for Cassandra, 9142 for Keyspaces.</summary>
+    public int Port { get; set; } = 9042;
+
+    /// <summary>The local datacenter for the load-balancing policy. Keyspaces: the region name.</summary>
+    public string LocalDatacenter { get; set; } = "datacenter1";
+
+    /// <summary>Server family; decides keyspace replication DDL and whether DDL is polled until ACTIVE.</summary>
+    public CassandraFlavor Flavor { get; set; } = CassandraFlavor.Cassandra;
+
+    /// <summary>Prefix of the per-tenant keyspace names: <c>{KeyspacePrefix}_{tenantId}</c>, normalised.</summary>
+    public string KeyspacePrefix { get; set; } = string.Empty;
+
+    /// <summary>The tenants allowed to use this source (allow-list), each with an optional explicit keyspace.</summary>
+    public List<CassandraTenantConfiguration> Tenants { get; set; } = new();
+
+    /// <summary>Authentication settings.</summary>
+    public CassandraAuthConfiguration Auth { get; set; } = new();
+
+    /// <summary>TLS settings (required for Keyspaces).</summary>
+    public CassandraTlsConfiguration Tls { get; set; } = new();
+
+    /// <summary>
+    /// Consistency level for every statement, by DataStax <c>ConsistencyLevel</c> name. Default
+    /// <c>LocalQuorum</c> (required by Keyspaces for writes).
+    /// </summary>
+    public string Consistency { get; set; } = "LocalQuorum";
+
+    /// <summary>Schema creation settings.</summary>
+    public CassandraSchemaConfiguration Schema { get; set; } = new();
+
+    /// <summary>Maximum statements per unlogged batch (Keyspaces allows 30).</summary>
+    public int MaxBatchSize { get; set; } = 30;
+
+    /// <summary>Maximum batches in flight at once during <c>AppendBatchAsync</c>.</summary>
+    public int MaxConcurrentWrites { get; set; } = 32;
+}
+
+/// <summary>One tenant allowed on a Cassandra source.</summary>
+public class CassandraTenantConfiguration
+{
+    /// <summary>The tenant identifier (matches <c>TenantId.Value</c>).</summary>
+    public string TenantId { get; set; } = null!;
+
+    /// <summary>
+    /// Explicit keyspace name; must already be valid (<c>[a-z][a-z0-9_]*</c>, at most 48 characters).
+    /// When <c>null</c>, <c>{KeyspacePrefix}_{TenantId}</c> normalised is used.
+    /// </summary>
+    public string? Keyspace { get; set; }
+}
+
+/// <summary>Authentication settings of a Cassandra source.</summary>
+public class CassandraAuthConfiguration
+{
+    /// <summary>The authentication mode.</summary>
+    public CassandraAuthMode Mode { get; set; } = CassandraAuthMode.None;
+
+    /// <summary>User name for <see cref="CassandraAuthMode.UsernamePassword"/>.</summary>
+    public string? Username { get; set; }
+
+    /// <summary>Password for <see cref="CassandraAuthMode.UsernamePassword"/>.</summary>
+    public string? Password { get; set; }
+
+    /// <summary>AWS region for <see cref="CassandraAuthMode.AwsSigV4"/>.</summary>
+    public string? Region { get; set; }
+}
+
+/// <summary>TLS settings of a Cassandra source.</summary>
+public class CassandraTlsConfiguration
+{
+    /// <summary>Whether to connect over TLS (Keyspaces: always).</summary>
+    public bool Enabled { get; set; }
+
+    /// <summary>
+    /// Path to a PEM/DER CA certificate the server certificate must chain to (Keyspaces: the Amazon
+    /// root CA). When <c>null</c>, the operating system's trust store is used.
+    /// </summary>
+    public string? CaCertificatePath { get; set; }
+}
+
+/// <summary>Schema creation settings of a Cassandra source.</summary>
+public class CassandraSchemaConfiguration
+{
+    /// <summary>
+    /// Create every configured tenant's keyspace and tables at host start. For development and
+    /// tests; in production apply <c>ICassandraSchemaManager.GenerateCql</c> out of band.
+    /// </summary>
+    public bool CreateIfMissing { get; set; }
+
+    /// <summary>Replication factor of keyspaces created on Apache Cassandra (SimpleStrategy).</summary>
+    public int ReplicationFactor { get; set; } = 1;
+
+    /// <summary>How long to wait for Keyspaces DDL to become ACTIVE.</summary>
+    public TimeSpan ActivePollTimeout { get; set; } = TimeSpan.FromMinutes(2);
+}
