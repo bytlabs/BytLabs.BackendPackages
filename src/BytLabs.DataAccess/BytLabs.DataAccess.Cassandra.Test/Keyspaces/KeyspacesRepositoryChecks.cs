@@ -43,6 +43,8 @@ public sealed class KeyspacesRepositoryFixture : IAsyncLifetime
 
     private CassandraSessionFactory Sessions => _sessions ??= new CassandraSessionFactory(Config);
 
+    public ISession Session => Sessions.GetSession();
+
     /// <summary>Makes the tenant's keyspace and <paramref name="tables"/> through the schema manager.</summary>
     public Task EnsureSchemaAsync(params ITimeSeriesTableDefinition[] tables)
     {
@@ -71,7 +73,7 @@ public sealed class KeyspacesRepositoryFixture : IAsyncLifetime
         try
         {
             if (_keyspaceRequested)
-                await DropKeyspaceAsync(_sessions.GetSession());
+                await KeyspacesSchema.DropKeyspaceAsync(_sessions.GetSession(), Keyspace);
         }
         catch (Exception e)
         {
@@ -84,34 +86,6 @@ public sealed class KeyspacesRepositoryFixture : IAsyncLifetime
             _sessions.Dispose();
             _sessions = null;
         }
-    }
-
-    private async Task DropKeyspaceAsync(ISession session)
-    {
-        // Tried again on any driver error: a table still being created can hold the drop up.
-        await KeyspacesCheckFixture.WaitAsync(
-            async () =>
-            {
-                try
-                {
-                    await session.ExecuteAsync(new SimpleStatement($"DROP KEYSPACE IF EXISTS {Keyspace}"));
-                    return null;
-                }
-                catch (DriverException e)
-                {
-                    return Mask(e.Message);
-                }
-            },
-            error => error == null,
-            KeyspacesCheckFixture.SchemaLimit,
-            error => $"the drop of keyspace {Keyspace} to be taken. Last error: {error}");
-
-        await KeyspacesCheckFixture.WaitAsync(
-            async () => (await session.ExecuteAsync(new SimpleStatement(
-                "SELECT keyspace_name FROM system_schema_mcs.keyspaces WHERE keyspace_name = ?", Keyspace))).Any(),
-            exists => !exists,
-            KeyspacesCheckFixture.SchemaLimit,
-            _ => $"keyspace {Keyspace} to be gone");
     }
 }
 
@@ -135,18 +109,35 @@ public sealed class KeyspacesRepositoryChecks(KeyspacesRepositoryFixture keyspac
         var at = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 60);
         await keyspaces.Repository(first).AppendAsync(new GrowingReading(device, "temp", at, 1.5), CancellationToken.None);
 
-        var grown = Table<GrownReading>("t_grow");
+        // Two new properties: the second column is added right after the first.
+        var grown = Table<TwiceGrownReading>("t_grow");
         await keyspaces.EnsureSchemaAsync(grown, second);
         var repository = keyspaces.Repository(grown);
-        await repository.AppendAsync(new GrownReading(device, "temp", at.AddSeconds(1), 2.5, 7), CancellationToken.None);
+        await repository.AppendAsync(new TwiceGrownReading(device, "temp", at.AddSeconds(1), 2.5, 7, "new"), CancellationToken.None);
 
         var points = await repository.LatestAsync(new SensorKey(device, "temp"), 10, at, CancellationToken.None);
         points.Should().BeEquivalentTo(new[]
         {
-            new GrownReading(device, "temp", at.AddSeconds(1), 2.5, 7),
-            new GrownReading(device, "temp", at, 1.5, 0)
+            new TwiceGrownReading(device, "temp", at.AddSeconds(1), 2.5, 7, "new"),
+            new TwiceGrownReading(device, "temp", at, 1.5)
         });
+
+        await TtlShouldBeOnAsync("t_grow", at);
     });
+
+    /// <summary>Keyspaces refuses a row's TTL unless the table has TTL switched on.</summary>
+    private async Task TtlShouldBeOnAsync(string table, DateTimeOffset at)
+    {
+        var name = $"{keyspaces.Keyspace}.{table}";
+        var key = new object[] { Guid.NewGuid(), "temp", TimeBucketMath.Floor(at, TimeBucket.Day), at };
+        await keyspaces.Session.ExecuteAsync(new SimpleStatement(
+            $"INSERT INTO {name} (device_id, channel, bucket, ts, reading) VALUES (?, ?, ?, ?, ?) USING TTL 3600",
+            [.. key, 3.5]));
+
+        var rows = await keyspaces.Session.ExecuteAsync(new SimpleStatement(
+            $"SELECT TTL(reading) FROM {name} WHERE device_id = ? AND channel = ? AND bucket = ? AND ts = ?", key));
+        rows.Single().GetValue<int?>(0).Should().BeGreaterThan(0);
+    }
 
     private static TimeSeriesTableMap<TPoint, SensorKey> Table<TPoint>(string table)
         where TPoint : ITimeSeriesPoint<SensorKey>

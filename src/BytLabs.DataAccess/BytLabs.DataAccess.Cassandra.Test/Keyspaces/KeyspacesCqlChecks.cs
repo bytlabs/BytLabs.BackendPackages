@@ -121,12 +121,7 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
         try
         {
             if (_keyspaceRequested)
-            {
-                // Tried again on any driver error: a table still being created can hold the drop up.
-                await SchemaAsync($"DROP KEYSPACE IF EXISTS {Keyspace}", retryAnyError: true);
-                await WaitAsync(KeyspaceExistsAsync, exists => !exists, SchemaLimit,
-                    _ => $"keyspace {Keyspace} to be gone (check it by hand)");
-            }
+                await KeyspacesSchema.DropKeyspaceAsync(Session, Keyspace, CountRefusal);
         }
         catch (Exception e)
         {
@@ -139,31 +134,10 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
         }
     }
 
-    /// <summary>
-    /// Sends a schema statement. Refused as one too many at once, it is sent again after 2 s until
-    /// <see cref="SchemaLimit"/>; any other error surfaces at once, unless <paramref name="retryAnyError"/>.
-    /// </summary>
-    public async Task SchemaAsync(string cql, bool retryAnyError = false)
-    {
-        var watch = Stopwatch.StartNew();
-        while (true)
-        {
-            try
-            {
-                await Session.ExecuteAsync(new SimpleStatement(cql));
-                return;
-            }
-            catch (DriverException e) when (watch.Elapsed < SchemaLimit && (retryAnyError || IsTooManyAtOnce(e)))
-            {
-                if (IsTooManyAtOnce(e))
-                    Interlocked.Increment(ref _schemaRefusals);
-                await Task.Delay(TimeSpan.FromSeconds(2));
-            }
-        }
-    }
+    /// <summary>Sends a schema statement, see <see cref="KeyspacesSchema.SendAsync"/>.</summary>
+    public Task SchemaAsync(string cql) => KeyspacesSchema.SendAsync(Session, cql, onTooManyAtOnce: CountRefusal);
 
-    private static bool IsTooManyAtOnce(DriverException e)
-        => e is InvalidQueryException && e.Message.Contains("Too many concurrent requests", StringComparison.OrdinalIgnoreCase);
+    private void CountRefusal() => Interlocked.Increment(ref _schemaRefusals);
 
     public string TableCql(string table, bool ttlProperty = true)
         => $"CREATE TABLE {Keyspace}.{table} (k text, bucket timestamp, ts timestamp, d text, v int, b blob, " +
@@ -208,12 +182,7 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
         => WaitAsync(() => TableStatusAsync(table), status => status == "ACTIVE", SchemaLimit,
             status => $"table {Keyspace}.{table} to be ACTIVE (last status: {status ?? "no row"})");
 
-    private async Task<bool> KeyspaceExistsAsync()
-    {
-        var rows = await Session.ExecuteAsync(new SimpleStatement(
-            "SELECT keyspace_name FROM system_schema_mcs.keyspaces WHERE keyspace_name = ?", Keyspace));
-        return rows.Any();
-    }
+    private Task<bool> KeyspaceExistsAsync() => KeyspacesSchema.KeyspaceExistsAsync(Session, Keyspace);
 
     /// <summary>Reads until <paramref name="done"/> accepts the value, or throws with the last value at the deadline.</summary>
     public static async Task<T> WaitAsync<T>(Func<Task<T>> read, Func<T, bool> done, TimeSpan limit, Func<T, string> waitingFor)

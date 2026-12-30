@@ -8,6 +8,7 @@ using BytLabs.Domain.TimeSeries;
 using BytLabs.Infrastructure.Exceptions;
 using Cassandra;
 using FluentAssertions;
+using Moq;
 
 namespace BytLabs.DataAccess.Cassandra.Test;
 
@@ -141,6 +142,19 @@ public class SchemaManagerTests(CassandraFixture cassandra)
     }
 
     [Fact, Trait("Category", "Cassandra")]
+    public async Task A_key_column_the_type_no_longer_has_throws_and_names_it()
+    {
+        using var h = new Schema(cassandra, "bytlabs_extrakey");
+        await h.EnsureAsync(Table<SensorReading, SensorKey>(b => b.Discriminator(p => p.Sequence)));
+        var before = await h.ColumnsAsync();
+
+        var act = () => h.EnsureAsync(Table<GrownReading, SensorKey>());
+
+        await act.Should().ThrowAsync<InfrastructureException>().WithMessage("*'sequence'*");
+        (await h.ColumnsAsync()).Should().BeEquivalentTo(before).And.NotContain("level int");
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
     public async Task A_column_the_type_no_longer_has_is_left_alone()
     {
         using var h = new Schema(cassandra, "bytlabs_leftover");
@@ -215,6 +229,111 @@ public class SchemaManagerTests(CassandraFixture cassandra)
             () => Task.FromException(Busy()), TimeSpan.Zero, TimeSpan.Zero, CancellationToken.None);
 
         await act.Should().ThrowAsync<InvalidQueryException>();
+    }
+
+    [Fact]
+    public async Task Schema_statements_of_two_tenants_go_one_at_a_time()
+    {
+        var running = 0;
+        var most = 0;
+        var sent = 0;
+        var session = new Mock<ISession>();
+        session.Setup(s => s.ExecuteAsync(It.IsAny<IStatement>())).Returns(async () =>
+        {
+            most = Math.Max(most, Interlocked.Increment(ref running));
+            await Task.Delay(50);
+            Interlocked.Decrement(ref running);
+            Interlocked.Increment(ref sent);
+            return new RowSet();
+        });
+        var config = new CassandraDatabaseConfiguration { ContactPoints = ["x"] };
+        using var sessions = new CassandraSessionFactory(config);
+        var manager = new CassandraSchemaManager(config, new CassandraKeyspaceResolver(config, null), sessions, []);
+        var column = new TimeSeriesColumn("level", "int", false);
+
+        await Task.WhenAll(new[] { "tenant_a", "tenant_b" }.Select(keyspace =>
+            manager.AddColumnAsync(session.Object, keyspace, "growing", column, CancellationToken.None)));
+
+        sent.Should().Be(2);
+        most.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task A_refused_alter_waits_for_the_column_another_process_is_adding()
+    {
+        var alter = new Alter(refusals: 1) { AddedAfterLooks = 3 };
+
+        await alter.RunAsync(lookLimit: TimeSpan.FromMinutes(1));
+
+        alter.Sent.Should().Be(1);
+        alter.Looks.Should().Be(3);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    // The status can still read ACTIVE for a moment after another ALTER was taken.
+    [InlineData(2)]
+    public async Task A_refused_alter_of_a_busy_table_is_sent_again_when_it_is_active(int staleActiveReads)
+    {
+        var alter = new Alter(refusals: 1) { BusyAfterReads = staleActiveReads };
+
+        await alter.RunAsync(lookLimit: TimeSpan.FromMinutes(1));
+
+        alter.Sent.Should().Be(2);
+        alter.Waits.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task A_refused_alter_of_an_active_table_without_the_column_surfaces()
+    {
+        var alter = new Alter(refusals: 1);
+
+        var act = () => alter.RunAsync(lookLimit: TimeSpan.FromMilliseconds(20));
+
+        await act.Should().ThrowAsync<InvalidQueryException>().WithMessage("refused");
+        alter.Sent.Should().Be(1);
+        alter.Looks.Should().BeGreaterThan(1);
+    }
+
+    [Fact]
+    public async Task A_table_still_busy_at_the_time_limit_surfaces_the_refusal()
+    {
+        var alter = new Alter(refusals: int.MaxValue) { BusyAfterReads = 0 };
+
+        var act = () => alter.RunAsync(lookLimit: TimeSpan.FromMinutes(1), limit: TimeSpan.Zero);
+
+        await act.Should().ThrowAsync<InvalidQueryException>();
+        alter.Sent.Should().Be(1);
+    }
+
+    /// <summary>A faked <c>ALTER TABLE</c> and what the server shows around it.</summary>
+    private sealed class Alter(int refusals)
+    {
+        private int _statusReads;
+
+        /// <summary>The column is listed from this look on; never when zero.</summary>
+        public int AddedAfterLooks { get; init; }
+
+        /// <summary>The table reads busy after this many ACTIVE reads, until waited for; never when <c>null</c>.</summary>
+        public int? BusyAfterReads { get; init; }
+
+        public int Sent { get; private set; }
+
+        public int Looks { get; private set; }
+
+        public int Waits { get; private set; }
+
+        public Task RunAsync(TimeSpan lookLimit, TimeSpan? limit = null)
+            => CassandraSchemaManager.AlterUntilAddedAsync(
+                () => ++Sent <= refusals ? Task.FromException(new InvalidQueryException("refused")) : Task.CompletedTask,
+                () => Task.FromResult(++Looks >= AddedAfterLooks && AddedAfterLooks > 0),
+                () => Task.FromResult(Waits > 0 || BusyAfterReads is not { } reads || _statusReads++ < reads),
+                () =>
+                {
+                    Waits++;
+                    return Task.CompletedTask;
+                },
+                limit ?? TimeSpan.FromMinutes(1), lookLimit, TimeSpan.FromMilliseconds(1), CancellationToken.None);
     }
 
     private static InvalidQueryException Busy() => new("Too many concurrent requests from a single subscriber");

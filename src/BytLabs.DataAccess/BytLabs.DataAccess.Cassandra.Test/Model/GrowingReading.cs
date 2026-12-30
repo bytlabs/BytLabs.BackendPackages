@@ -14,6 +14,13 @@ public sealed record GrownReading(Guid DeviceId, string Channel, DateTimeOffset 
     public SensorKey SeriesKey => new(DeviceId, Channel);
 }
 
+/// <summary><see cref="GrowingReading"/> after two more properties, so that one column is added right after another.</summary>
+public sealed record TwiceGrownReading(Guid DeviceId, string Channel, DateTimeOffset Timestamp, double Reading, int Level = 0, string? Note = null)
+    : ITimeSeriesPoint<SensorKey>
+{
+    public SensorKey SeriesKey => new(DeviceId, Channel);
+}
+
 /// <summary><see cref="GrowingReading"/> with <c>Reading</c> turned into text, and one more property.</summary>
 public sealed record RetypedReading(Guid DeviceId, string Channel, DateTimeOffset Timestamp, string Reading, int Level = 0) : ITimeSeriesPoint<SensorKey>
 {

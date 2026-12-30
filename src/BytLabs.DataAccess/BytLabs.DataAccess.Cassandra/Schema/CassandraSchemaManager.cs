@@ -15,6 +15,8 @@ namespace BytLabs.DataAccess.Cassandra.Schema;
 /// Use <see cref="EnsureTenantSchemaAsync"/> when onboarding a tenant, or <see cref="GenerateCql"/>
 /// to apply the same DDL out of band in production. Offboarding a tenant is <c>DROP KEYSPACE</c>;
 /// there is deliberately no API for it.
+/// <see cref="GenerateCql"/> only creates: it gives no <c>ALTER TABLE</c> for the columns a type has gained,
+/// and on Keyspaces it does not switch TTL on for a table that already exists without it.
 /// </remarks>
 public interface ICassandraSchemaManager
 {
@@ -25,8 +27,9 @@ public interface ICassandraSchemaManager
     /// Creates the tenant's keyspace and tables if missing, and adds missing value columns to existing
     /// tables (on Keyspaces, waits until ACTIVE). A column the point type no longer has is left alone.
     /// </summary>
-    /// <exception cref="InfrastructureException">A column has another type than the point's property, or a
-    /// primary key column is missing: neither can be changed, so the table is left as it is.</exception>
+    /// <exception cref="InfrastructureException">A column has another type than the point's property, or the
+    /// table's primary key has a column more or less than the type's: neither can be changed, so the table is
+    /// left as it is.</exception>
     Task EnsureTenantSchemaAsync(string tenantId, CancellationToken ct);
 
     /// <summary>Runs <see cref="EnsureTenantSchemaAsync"/> for every configured tenant.</summary>
@@ -39,6 +42,8 @@ public interface ICassandraSchemaManager
 public sealed class CassandraSchemaManager : ICassandraSchemaManager
 {
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ColumnLookLimit = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan ColumnLookDelay = TimeSpan.FromSeconds(1);
 
     // Keyspaces refuses schema statements sent at once, so the source sends them one at a time.
     private readonly SemaphoreSlim _schemaGate = new(1, 1);
@@ -125,21 +130,63 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
         }
     }
 
+    /// <summary>
+    /// Sends an <c>ALTER TABLE … ADD</c> until the column is there. A refused one is not judged by its text:
+    /// the column is looked for, for up to <paramref name="lookLimit"/>, since another process may be adding
+    /// it; a table that is not ACTIVE is waited for and the statement sent again, until <paramref name="limit"/>.
+    /// Otherwise the refusal surfaces.
+    /// </summary>
+    internal static async Task AlterUntilAddedAsync(Func<Task> alter, Func<Task<bool>> isAdded, Func<Task<bool>> isActive,
+        Func<Task> waitActive, TimeSpan limit, TimeSpan lookLimit, TimeSpan lookDelay, CancellationToken ct)
+    {
+        var deadline = DateTimeOffset.UtcNow + limit;
+        while (true)
+        {
+            try
+            {
+                await alter();
+                return;
+            }
+            catch (InvalidQueryException)
+            {
+                var lookUntil = DateTimeOffset.UtcNow + lookLimit;
+                while (true)
+                {
+                    if (await isAdded())
+                        return;
+                    // Also looked at after a delay: the status can still read ACTIVE just after an ALTER.
+                    if (!await isActive())
+                        break;
+                    if (DateTimeOffset.UtcNow >= lookUntil)
+                        throw;
+                    await Task.Delay(lookDelay, ct);
+                }
+
+                if (DateTimeOffset.UtcNow >= deadline)
+                    throw;
+                await waitActive();
+            }
+        }
+    }
+
     /// <summary>Adds a value column. One that another process has just added, with the same type, is accepted.</summary>
     internal async Task AddColumnAsync(ISession session, string keyspace, string table, TimeSeriesColumn column, CancellationToken ct)
     {
-        try
-        {
-            await SchemaAsync(session, $"ALTER TABLE {keyspace}.{table} ADD {column.Name} {column.CqlType}", ct);
-        }
-        catch (InvalidQueryException)
-        {
-            await WaitForTableAsync(session, keyspace, table, ct);
-            var columns = await ReadColumnsAsync(session, keyspace, table);
-            if (!columns.TryGetValue(column.Name, out var found))
-                throw;
-            EnsureSameType(keyspace, table, column, found.Type);
-        }
+        await AlterUntilAddedAsync(
+            () => SchemaAsync(session, $"ALTER TABLE {keyspace}.{table} ADD {column.Name} {column.CqlType}", ct),
+            async () =>
+            {
+                var columns = await ReadColumnsAsync(session, keyspace, table);
+                if (!columns.TryGetValue(column.Name, out var found))
+                    return false;
+                EnsureSameType(keyspace, table, column, found.Type);
+                return true;
+            },
+            // Apache Cassandra has no table status.
+            async () => _config.Flavor != CassandraFlavor.Keyspaces
+                || IsActive(await ReadTableStatusAsync(session, keyspace, table)),
+            () => WaitForTableAsync(session, keyspace, table, ct),
+            _config.Schema.ActivePollTimeout, ColumnLookLimit, ColumnLookDelay, ct);
 
         await WaitForTableAsync(session, keyspace, table, ct);
         if (_config.Flavor == CassandraFlavor.Keyspaces)
@@ -156,6 +203,13 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
         }, $"table {keyspace}.{table.Table} did not list its columns", ct);
 
         // Every column is checked before any is added, so a table that cannot work is not changed.
+        var expectedKey = table.ColumnDefinitions.Where(c => c.IsPrimaryKey).Select(c => c.Name).ToHashSet(StringComparer.Ordinal);
+        var unknownKey = columns.Where(c => c.Value.IsPrimaryKey && !expectedKey.Contains(c.Key))
+            .Select(c => $"'{c.Key}'").Order(StringComparer.Ordinal).ToList();
+        if (unknownKey.Count > 0)
+            throw new InfrastructureException(
+                $"Table {keyspace}.{table.Table} has primary key column(s) {string.Join(", ", unknownKey)} that the point type's key " +
+                "does not have, so writes would fail: use another table name, or drop the table.");
         var missing = new List<TimeSeriesColumn>();
         foreach (var column in table.ColumnDefinitions)
         {
@@ -223,11 +277,18 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
             ? Task.CompletedTask
             : WaitAsync(async () =>
             {
-                var rows = await session.ExecuteAsync(new SimpleStatement(
-                    "SELECT status FROM system_schema_mcs.tables WHERE keyspace_name = ? AND table_name = ?", keyspace, table));
-                var status = rows.FirstOrDefault()?.GetValue<string>("status");
-                return (string.Equals(status, "ACTIVE", StringComparison.OrdinalIgnoreCase), status ?? "missing");
+                var status = await ReadTableStatusAsync(session, keyspace, table);
+                return (IsActive(status), status ?? "missing");
             }, $"Amazon Keyspaces table {keyspace}.{table} did not become ACTIVE", ct);
+
+    private static async Task<string?> ReadTableStatusAsync(ISession session, string keyspace, string table)
+    {
+        var rows = await session.ExecuteAsync(new SimpleStatement(
+            "SELECT status FROM system_schema_mcs.tables WHERE keyspace_name = ? AND table_name = ?", keyspace, table));
+        return rows.FirstOrDefault()?.GetValue<string>("status");
+    }
+
+    private static bool IsActive(string? status) => string.Equals(status, "ACTIVE", StringComparison.OrdinalIgnoreCase);
 
     // A table can read ACTIVE before an added column can be used.
     private Task WaitForColumnAsync(ISession session, string keyspace, string table, string column, CancellationToken ct)
