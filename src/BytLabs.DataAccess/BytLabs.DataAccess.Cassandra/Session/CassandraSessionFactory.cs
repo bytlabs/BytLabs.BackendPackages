@@ -68,7 +68,7 @@ public sealed class CassandraSessionFactory : IDisposable
     /// the next one then starts a new connect.
     /// </summary>
     /// <param name="ct">Ends this caller's wait only.</param>
-    /// <exception cref="InfrastructureException">Cassandra cannot be reached, or not within <c>RequestTimeout</c>.</exception>
+    /// <exception cref="DataSourceUnavailableException">Cassandra cannot be reached, or not within <c>RequestTimeout</c>.</exception>
     /// <exception cref="ObjectDisposedException">The factory is disposed.</exception>
     public Task<ISession> GetSessionAsync(CancellationToken ct) => GetSessionAsync(StartRequest(), ct);
 
@@ -76,7 +76,7 @@ public sealed class CassandraSessionFactory : IDisposable
     /// Runs a statement, connecting first when needed. Connecting, the request and any new tries together take at
     /// most <c>RequestTimeout</c>. A statement marked idempotent is tried again while the server is busy.
     /// </summary>
-    /// <exception cref="InfrastructureException">Cassandra cannot be reached.</exception>
+    /// <exception cref="DataSourceUnavailableException">Cassandra cannot be reached.</exception>
     /// <exception cref="TimeoutException">The request took longer than <c>RequestTimeout</c>. When the server was
     /// too busy to take it, its own error is the inner exception.</exception>
     public async Task<RowSet> ExecuteAsync(IStatement statement, CancellationToken ct)
@@ -106,7 +106,7 @@ public sealed class CassandraSessionFactory : IDisposable
         }
         catch (TimeoutException e)
         {
-            throw new InfrastructureException(LimitedRequest.Unreachable, e);
+            throw new DataSourceUnavailableException(LimitedRequest.Unreachable, e);
         }
     }
 
@@ -182,7 +182,7 @@ public sealed class CassandraSessionFactory : IDisposable
                 _nextConnect = Deadline.After(_config.ReconnectDelay);
             if (e is ObjectDisposedException && _disposed)
                 throw;
-            throw new InfrastructureException(LimitedRequest.Unreachable, e);
+            throw new DataSourceUnavailableException(LimitedRequest.Unreachable, e);
         }
     }
 

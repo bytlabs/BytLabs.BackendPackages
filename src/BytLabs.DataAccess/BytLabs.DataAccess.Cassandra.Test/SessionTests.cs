@@ -40,8 +40,22 @@ public class SessionTests(CassandraFixture cassandra)
             Registration = new HealthCheckRegistration("cassandra:test", check, HealthStatus.Unhealthy, null)
         });
 
-        result.Status.Should().Be(HealthStatus.Healthy, result.Exception?.ToString());
+        result.Status.Should().Be(HealthStatus.Healthy, result.Description);
         (await factory.GetSessionAsync(CancellationToken.None)).Keyspace.Should().BeNullOrEmpty();
+    }
+
+    [Fact]
+    public async Task A_failed_health_check_names_the_kinds_of_error_and_not_the_error_itself()
+    {
+        // Never started, so the port is closed.
+        using var relay = new TcpRelay("127.0.0.1", 1);
+        using var factory = new CassandraSessionFactory(new CassandraDatabaseConfiguration { ContactPoints = ["127.0.0.1"], Port = relay.Port });
+
+        var result = await new CassandraHealthCheck(factory).CheckHealthAsync(new HealthCheckContext());
+
+        result.Status.Should().Be(HealthStatus.Unhealthy);
+        result.Exception.Should().BeNull("it can name the user and the AWS account");
+        result.Description.Should().Contain(nameof(NoHostAvailableException)).And.NotContain("127.0.0.1");
     }
 
     [Fact]
@@ -52,7 +66,7 @@ public class SessionTests(CassandraFixture cassandra)
 
         var act = () => factory.ExecuteAsync(Ping(), CancellationToken.None);
 
-        (await act.Should().ThrowAsync<InfrastructureException>().WithMessage("Cassandra cannot be reached."))
+        (await act.Should().ThrowAsync<DataSourceUnavailableException>().WithMessage("Cassandra cannot be reached."))
             .Which.InnerException.Should().NotBeNull();
         watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(7));
     }
@@ -68,7 +82,7 @@ public class SessionTests(CassandraFixture cassandra)
         var error = await Record.ExceptionAsync(act);
         watch.Stop();
 
-        error.Should().BeOfType<InfrastructureException>();
+        error.Should().BeOfType<DataSourceUnavailableException>();
         watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(1));
     }
 
@@ -149,7 +163,7 @@ public class SessionTests(CassandraFixture cassandra)
         var session = await factory.GetSessionAsync(CancellationToken.None);
 
         relay.Stop();
-        await act.Should().ThrowAsync<InfrastructureException>().WithMessage("Cassandra cannot be reached.");
+        await act.Should().ThrowAsync<DataSourceUnavailableException>().WithMessage("Cassandra cannot be reached.");
         relay.Start();
 
         await SucceedsWithinAsync(act, TimeSpan.FromSeconds(15));
@@ -175,7 +189,7 @@ public class SessionTests(CassandraFixture cassandra)
         // Only the connect is slow.
         relay.Delay = TimeSpan.Zero;
 
-        read.Should().BeOfType<InfrastructureException>().Which.InnerException.Should().BeOfType<TimeoutException>();
+        read.Should().BeOfType<DataSourceUnavailableException>().Which.InnerException.Should().BeOfType<TimeoutException>();
         readTook.Should().BeLessThan(limit + TimeSpan.FromSeconds(1.5));
         connecting.Should().BeTrue();
         await FluentActions.Awaiting(() => schema).Should().NotThrowAsync();
@@ -194,7 +208,7 @@ public class SessionTests(CassandraFixture cassandra)
 
         var act = () => SchemaManager(config, factory).ClearTenantAsync("Test", CancellationToken.None);
 
-        await act.Should().ThrowAsync<InfrastructureException>().WithMessage("Cassandra cannot be reached.");
+        await act.Should().ThrowAsync<DataSourceUnavailableException>().WithMessage("Cassandra cannot be reached.");
         // Neither the request timeout of 5 s nor the connect itself.
         watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(4));
     }
@@ -218,7 +232,7 @@ public class SessionTests(CassandraFixture cassandra)
 
         var act = () => SchemaManager(config, factory).EnsureAllTenantsAsync(CancellationToken.None);
 
-        (await act.Should().ThrowAsync<InfrastructureException>()).Which.InnerException.Should().BeOfType<NoHostAvailableException>();
+        (await act.Should().ThrowAsync<DataSourceUnavailableException>()).Which.InnerException.Should().BeOfType<NoHostAvailableException>();
         // Again, inside the reconnect delay.
         await act.Should().ThrowAsync<InfrastructureException>();
         watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(30));
@@ -577,7 +591,7 @@ public class LimitedRequestTests
             return Task.FromException<string>(lost);
         }, true, Deadline.After(Long), CancellationToken.None);
 
-        (await act.Should().ThrowAsync<InfrastructureException>()).Which.InnerException.Should().BeSameAs(lost);
+        (await act.Should().ThrowAsync<DataSourceUnavailableException>()).Which.InnerException.Should().BeSameAs(lost);
         calls.Should().Be(1);
     }
 

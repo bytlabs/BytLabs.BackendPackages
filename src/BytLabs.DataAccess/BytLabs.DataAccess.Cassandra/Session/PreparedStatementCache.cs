@@ -9,7 +9,7 @@ namespace BytLabs.DataAccess.Cassandra.Session;
 /// Prepares each distinct CQL text once per source. CQL texts carry the fully-qualified
 /// <c>keyspace.table</c>, so the cache is effectively keyed by <c>(tenant keyspace, statement)</c>.
 /// </summary>
-public sealed class PreparedStatementCache
+internal sealed class PreparedStatementCache
 {
     private readonly CassandraSessionFactory _sessions;
     private readonly ConcurrentDictionary<string, Lazy<Task<PreparedStatement>>> _cache = new(StringComparer.Ordinal);
@@ -25,7 +25,7 @@ public sealed class PreparedStatementCache
     /// Returns the prepared statement for <paramref name="cql"/>, preparing it on first use. Callers at the
     /// same time share one prepare; cancelling one of them ends only its own wait. A failure is not kept.
     /// </summary>
-    /// <exception cref="InfrastructureException">Cassandra cannot be reached.</exception>
+    /// <exception cref="DataSourceUnavailableException">Cassandra cannot be reached.</exception>
     /// <exception cref="TimeoutException">It took longer than <c>RequestTimeout</c>.</exception>
     public Task<PreparedStatement> GetAsync(string cql, CancellationToken ct) => GetAsync(cql, _sessions.StartRequest(), ct);
 

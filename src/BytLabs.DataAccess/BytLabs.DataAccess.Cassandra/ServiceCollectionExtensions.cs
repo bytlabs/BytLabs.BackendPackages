@@ -50,7 +50,7 @@ public static class ServiceCollectionExtensions
     /// <remarks>
     /// The source is never transactional: its writes go out immediately and are not rolled back
     /// with the transactional source. Registers, keyed by <paramref name="name"/>: the configuration,
-    /// <see cref="CassandraSessionFactory"/> (one cluster/session per source), <see cref="PreparedStatementCache"/>,
+    /// <see cref="CassandraSessionFactory"/> (one cluster/session per source), a cache of its prepared statements,
     /// the scoped <see cref="CassandraKeyspaceResolver"/>, <see cref="ICassandraSchemaManager"/> and a no-op
     /// unit of work; a <c>cassandra:{name}</c> health check; a hosted service that starts connecting when the
     /// host starts, without holding the start up or failing it; and, when <c>Schema.CreateIfMissing</c> is set, a

@@ -5,7 +5,8 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 namespace BytLabs.DataAccess.Cassandra;
 
 /// <summary>
-/// Health check for a Cassandra source: <c>SELECT now() FROM system.local</c>.
+/// Health check for a Cassandra source: <c>SELECT now() FROM system.local</c>. A failure names the kinds of error,
+/// without their messages.
 /// </summary>
 public sealed class CassandraHealthCheck(CassandraSessionFactory sessions) : IHealthCheck
 {
@@ -19,7 +20,9 @@ public sealed class CassandraHealthCheck(CassandraSessionFactory sessions) : IHe
         }
         catch (Exception ex)
         {
-            return new HealthCheckResult(context.Registration?.FailureStatus ?? HealthStatus.Unhealthy, "Cassandra query failed.", ex);
+            // Not the exception itself: what Amazon Keyspaces answers can name the user and the AWS account.
+            return new HealthCheckResult(context.Registration?.FailureStatus ?? HealthStatus.Unhealthy,
+                $"Cassandra query failed ({CassandraConnectionStarter.KindsOf(ex)}).");
         }
     }
 }

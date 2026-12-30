@@ -24,7 +24,7 @@ internal static class LimitedRequest
     /// <param name="deadline">The limit for all tries together.</param>
     /// <param name="ct">Ends the wait; a request already sent is left to finish unseen.</param>
     /// <exception cref="TimeoutException">No answer in time. Holds the server's last busy error, if it gave one.</exception>
-    /// <exception cref="InfrastructureException">No server can be reached.</exception>
+    /// <exception cref="DataSourceUnavailableException">No server can be reached.</exception>
     public static async Task<T> RunAsync<T>(Func<TimeSpan, Task<T>> send, bool idempotent, Deadline deadline, CancellationToken ct)
     {
         Exception? busy = null;
@@ -48,7 +48,7 @@ internal static class LimitedRequest
             // connects again by itself. Waiting here would hold every caller for as long as an outage lasts.
             catch (Exception e) when (e is NoHostAvailableException or SocketException && !IsBusy(e))
             {
-                throw new InfrastructureException(Unreachable, e);
+                throw new DataSourceUnavailableException(Unreachable, e);
             }
 
             var wait = delay * (1 + Random.Shared.NextDouble() / 2);

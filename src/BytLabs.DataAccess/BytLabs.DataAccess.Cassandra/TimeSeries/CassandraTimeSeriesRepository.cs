@@ -42,8 +42,8 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
     private readonly TimeProvider _clock;
     private readonly TenantSchemaGate? _schemaGate;
 
-    /// <summary>Initializes the repository.</summary>
-    public CassandraTimeSeriesRepository(
+    /// <summary>Initializes the repository. Internal: <c>WithTimeSeries</c> registers it.</summary>
+    internal CassandraTimeSeriesRepository(
         CassandraSessionFactory sessions,
         PreparedStatementCache statements,
         CassandraKeyspaceResolver keyspaces,

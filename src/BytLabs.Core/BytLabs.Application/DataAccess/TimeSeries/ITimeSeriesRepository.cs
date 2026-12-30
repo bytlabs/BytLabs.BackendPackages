@@ -15,6 +15,11 @@ namespace BytLabs.Application.DataAccess.TimeSeries;
 /// A time-series repository does not take part in the command transaction. Its writes are sent
 /// immediately and are <b>not</b> rolled back when a transactional data source rolls back.
 /// </para>
+/// <para>
+/// Any call can throw <c>DataSourceUnavailableException</c> (an <c>InfrastructureException</c> of
+/// BytLabs.Infrastructure) when the store cannot be reached, and <see cref="TimeoutException"/> when the store did
+/// not answer in time. The same call can succeed later.
+/// </para>
 /// </remarks>
 public interface ITimeSeriesRepository<TPoint, TSeriesKey>
     where TPoint : ITimeSeriesPoint<TSeriesKey>

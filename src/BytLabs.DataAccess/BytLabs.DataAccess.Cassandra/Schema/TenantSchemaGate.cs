@@ -17,7 +17,7 @@ namespace BytLabs.DataAccess.Cassandra.Schema;
 /// <see cref="ICassandraSchemaManager.EnsureTenantSchemaAsync"/> is called.
 /// </para>
 /// </remarks>
-public sealed class TenantSchemaGate
+internal sealed class TenantSchemaGate
 {
     private readonly ICassandraSchemaManager _schema;
     private readonly ConcurrentDictionary<string, Lazy<Task>> _tenants = new(StringComparer.Ordinal);
