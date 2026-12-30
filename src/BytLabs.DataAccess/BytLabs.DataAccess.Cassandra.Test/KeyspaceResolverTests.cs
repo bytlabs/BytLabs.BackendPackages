@@ -39,6 +39,46 @@ public class KeyspaceResolverTests
             .Should().Throw<InfrastructureException>().WithMessage("*Bad-Name*");
 
     [Fact]
+    public void Resolver_unlisted_tenant_resolves_when_allowed()
+    {
+        var config = Config(new CassandraTenantConfiguration { TenantId = "Test" });
+        config.AllowUnlistedTenants = true;
+
+        new CassandraKeyspaceResolver(config, new TestTenants("other")).ResolveCurrent().Should().Be("mstemplate_other");
+    }
+
+    [Fact]
+    public void Resolver_listed_tenant_keeps_its_name_when_unlisted_are_allowed()
+    {
+        var config = Config(new CassandraTenantConfiguration { TenantId = "Acme-1" });
+        config.AllowUnlistedTenants = true;
+
+        new CassandraKeyspaceResolver(config, null).ResolveFor("Acme-1").Should().Be("mstemplate_acme_1");
+    }
+
+    [Fact]
+    public void Resolver_unlisted_tenant_never_lands_in_a_listed_keyspace()
+    {
+        var config = Config(new CassandraTenantConfiguration { TenantId = "shared", Keyspace = "mstemplate_other" });
+        config.AllowUnlistedTenants = true;
+
+        FluentActions.Invoking(() => new CassandraKeyspaceResolver(config, null).ResolveFor("other"))
+            .Should().Throw<InfrastructureException>().WithMessage("*'shared'*'other'*'mstemplate_other'*");
+    }
+
+    [Fact]
+    public void Resolver_All_lists_listed_tenants_only()
+    {
+        var config = Config(new CassandraTenantConfiguration { TenantId = "Test" });
+        config.AllowUnlistedTenants = true;
+        var resolver = new CassandraKeyspaceResolver(config, null);
+
+        resolver.ResolveFor("other");
+
+        resolver.All().Keys.Should().Equal("Test");
+    }
+
+    [Fact]
     public void Resolver_All_lists_every_tenant()
         => new CassandraKeyspaceResolver(Config(new CassandraTenantConfiguration { TenantId = "Test" }, new CassandraTenantConfiguration { TenantId = "default" }), new TestTenants("Test"))
             .All().Should().BeEquivalentTo(new Dictionary<string, string> { ["Test"] = "mstemplate_test", ["default"] = "mstemplate_default" });

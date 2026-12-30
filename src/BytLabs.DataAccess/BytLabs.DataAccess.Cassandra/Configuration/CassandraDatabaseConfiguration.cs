@@ -54,8 +54,18 @@ public class CassandraDatabaseConfiguration : DatabaseConfiguration
     /// <summary>Prefix of the per-tenant keyspace names: <c>{KeyspacePrefix}_{tenantId}</c>, normalised.</summary>
     public string KeyspacePrefix { get; set; } = string.Empty;
 
-    /// <summary>The tenants allowed to use this source (allow-list), each with an optional explicit keyspace.</summary>
+    /// <summary>
+    /// The tenants listed on this source, each with an optional explicit keyspace. Only these may use
+    /// it (allow-list), unless <see cref="AllowUnlistedTenants"/> is set.
+    /// </summary>
     public List<CassandraTenantConfiguration> Tenants { get; set; } = new();
+
+    /// <summary>
+    /// Also accept a tenant that is not in <see cref="Tenants"/>; its keyspace is
+    /// <c>CassandraKeyspaceNaming.ForUnlisted</c>. Default <c>false</c>. <c>CreateIfMissing</c> makes
+    /// no keyspace for such a tenant at host start.
+    /// </summary>
+    public bool AllowUnlistedTenants { get; set; }
 
     /// <summary>Authentication settings.</summary>
     public CassandraAuthConfiguration Auth { get; set; } = new();

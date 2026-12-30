@@ -14,7 +14,7 @@ namespace BytLabs.DataAccess.Cassandra.TimeSeries;
 /// <remarks>
 /// <list type="bullet">
 /// <item><description>Each tenant has its own keyspace, resolved per call from the current tenant;
-/// a tenant outside the source's allow-list is rejected.</description></item>
+/// a tenant outside the source's allow-list is rejected, unless the source allows unlisted tenants.</description></item>
 /// <item><description>Appends are upserts of <c>(series, bucket, ts[, discriminator])</c>, so retries
 /// never duplicate. Timestamps are stored in UTC, truncated to the millisecond.</description></item>
 /// <item><description>Writes are sent immediately; they take no part in, and are not rolled back with,
