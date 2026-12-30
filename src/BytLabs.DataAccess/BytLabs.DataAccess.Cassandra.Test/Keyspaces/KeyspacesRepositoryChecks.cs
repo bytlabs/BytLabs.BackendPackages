@@ -8,6 +8,7 @@ using BytLabs.DataAccess.Cassandra.TimeSeries;
 using BytLabs.Domain.TimeSeries;
 using Cassandra;
 using FluentAssertions;
+using Xunit.Abstractions;
 
 namespace BytLabs.DataAccess.Cassandra.Test.Keyspaces;
 
@@ -91,7 +92,7 @@ public sealed class KeyspacesRepositoryFixture : IAsyncLifetime
 
 /// <summary>The package's own classes against real Amazon Keyspaces, run by hand with a log-in.</summary>
 [Trait("Category", "Keyspaces")]
-public sealed class KeyspacesRepositoryChecks(KeyspacesRepositoryFixture keyspaces)
+public sealed class KeyspacesRepositoryChecks(KeyspacesRepositoryFixture keyspaces, ITestOutputHelper output)
     : IClassFixture<KeyspacesRepositoryFixture>
 {
     [KeyspacesFact]
@@ -123,6 +124,46 @@ public sealed class KeyspacesRepositoryChecks(KeyspacesRepositoryFixture keyspac
         });
 
         await TtlShouldBeOnAsync("t_grow", at);
+    });
+
+    [KeyspacesFact]
+    public Task Expiry_per_row_through_the_package() => Guarded(async () =>
+    {
+        // A table the other check uses too; made here as well, so that the order does not matter.
+        var table = Table<GrowingReading>("t_second");
+        await keyspaces.EnsureSchemaAsync(table);
+        var repository = keyspaces.Repository(table);
+
+        var key = new SensorKey(Guid.NewGuid(), "temp");
+        var now = DateTimeOffset.UtcNow;
+        var at = DateTimeOffset.FromUnixTimeSeconds(now.ToUnixTimeSeconds() - 60);
+        var short5 = new GrowingReading(key.DeviceId, key.Channel, at, 5);
+        var hour = new GrowingReading(key.DeviceId, key.Channel, at.AddSeconds(1), 3600);
+        var kept = new GrowingReading(key.DeviceId, key.Channel, at.AddSeconds(2), 0);
+        var expiry = now.AddSeconds(5);
+
+        await repository.AppendBatchAsync([short5, hour, kept],
+            p => p.Reading == 0 ? null : p == short5 ? expiry : now.AddHours(1), CancellationToken.None);
+
+        Task<IReadOnlyList<GrowingReading>> ReadAsync() => repository.LatestAsync(key, 10, at, CancellationToken.None);
+
+        (await ReadAsync()).Should().BeEquivalentTo(new[] { short5, hour, kept });
+        var ttls = await keyspaces.Session.ExecuteAsync(new SimpleStatement(
+            $"SELECT ts, TTL(reading) FROM {keyspaces.Keyspace}.t_second WHERE device_id = ? AND channel = ? AND bucket = ?",
+            key.DeviceId, key.Channel, TimeBucketMath.Floor(at, TimeBucket.Day)));
+        foreach (var row in ttls)
+            output.WriteLine(keyspaces.Mask($"ts {row.GetValue<DateTimeOffset>("ts"):O}: TTL {row.GetValue<int?>(1)?.ToString() ?? "none"}"));
+
+        var deadline = expiry.AddSeconds(30);
+        var points = await ReadAsync();
+        while (points.Count > 2 && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(1));
+            points = await ReadAsync();
+        }
+
+        output.WriteLine($"{points.Count} rows {(DateTimeOffset.UtcNow - expiry).TotalSeconds:F1} s after the 5 s expiry");
+        points.Should().BeEquivalentTo(new[] { hour, kept });
     });
 
     /// <summary>Keyspaces refuses a row's TTL unless the table has TTL switched on.</summary>

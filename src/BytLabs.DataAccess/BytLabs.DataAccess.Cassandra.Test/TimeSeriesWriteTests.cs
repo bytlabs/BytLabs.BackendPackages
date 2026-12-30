@@ -1,7 +1,10 @@
+using BytLabs.DataAccess.Cassandra.Session;
+using BytLabs.DataAccess.Cassandra.Tenancy;
 using BytLabs.DataAccess.Cassandra.Test.Model;
 using BytLabs.DataAccess.Cassandra.TimeSeries;
 using BytLabs.Infrastructure.Exceptions;
 using FluentAssertions;
+using Microsoft.Extensions.Time.Testing;
 
 namespace BytLabs.DataAccess.Cassandra.Test;
 
@@ -151,4 +154,85 @@ public class TimeSeriesWriteTests(CassandraFixture cassandra)
 
         await act.Should().ThrowAsync<InfrastructureException>().WithMessage("*'Intruder'*");
     }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task Each_row_gets_its_own_ttl()
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "w_expiry");
+        var device = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+
+        await Clocked(h, now).AppendBatchAsync(
+            [new SensorReading(device, "temp", T0, 1), new SensorReading(device, "temp", T0.AddMinutes(1), 2)],
+            p => now.AddHours(p.Reading), CancellationToken.None);
+
+        var ttls = await TtlsAsync(h, device);
+        ttls[0].Should().BeInRange(3540, 3600);
+        ttls[1].Should().BeInRange(7140, 7200);
+    }
+
+    [Fact]
+    public void Ttl_is_rounded_up_to_a_second()
+    {
+        CassandraTimeSeriesRepository<SensorReading, SensorKey>.TtlSeconds(T0.AddSeconds(1.2), null, T0, out var expired)
+            .Should().Be(2);
+        expired.Should().BeFalse();
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task A_row_past_its_expiry_is_not_written()
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "w_expiry");
+        var device = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        var repository = Clocked(h, now);
+
+        await repository.AppendBatchAsync(
+            [new SensorReading(device, "temp", T0, -1), new SensorReading(device, "temp", T0.AddMinutes(1), 0), new SensorReading(device, "temp", T0.AddMinutes(2), 3600)],
+            p => now.AddSeconds(p.Reading), CancellationToken.None);
+        await repository.AppendAsync(new SensorReading(device, "temp", T0.AddMinutes(3), 4), now, CancellationToken.None);
+
+        (await h.RowsAsync("Test", device)).Select(r => r.GetValue<double>("reading")).Should().Equal(3600);
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task A_batch_with_every_row_expired_does_nothing()
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "w_expiry");
+        h.Tenants.Current = "Nobody"; // no keyspace: reaching for one would throw
+        var now = DateTimeOffset.UtcNow;
+        var repository = Clocked(h, now);
+        var point = new SensorReading(Guid.NewGuid(), "temp", T0, 1);
+
+        await repository.AppendBatchAsync([point], _ => now, CancellationToken.None);
+        await repository.AppendAsync(point, now.AddSeconds(-1), CancellationToken.None);
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task Null_expiry_uses_the_table_ttl()
+    {
+        using var kept = await TimeSeriesHarness.CreateAsync(cassandra, "w_ttl", b => b.Ttl(TimeSpan.FromHours(1)));
+        using var plain = await TimeSeriesHarness.CreateAsync(cassandra, "w_expiry");
+        var device = Guid.NewGuid();
+        var point = new SensorReading(device, "temp", T0, 1);
+
+        await kept.Repository.AppendAsync(point, null, CancellationToken.None);
+        await plain.Repository.AppendBatchAsync([point], _ => null, CancellationToken.None);
+
+        (await TtlsAsync(kept, device)).Single().Should().BeInRange(3540, 3600);
+        (await TtlsAsync(plain, device)).Single().Should().BeNull();
+    }
+
+    [Fact]
+    public void An_expiry_over_20_years_is_capped()
+        => CassandraTimeSeriesRepository<SensorReading, SensorKey>.TtlSeconds(T0.AddYears(25), null, T0, out _)
+            .Should().Be(630_720_000);
+
+    private static CassandraTimeSeriesRepository<SensorReading, SensorKey> Clocked(TimeSeriesHarness h, DateTimeOffset now)
+        => new(h.Sessions, new PreparedStatementCache(h.Sessions), new CassandraKeyspaceResolver(h.Config, h.Tenants),
+            h.Map, h.Map.Options, h.Config, new FakeTimeProvider(now));
+
+    /// <summary><c>TTL(reading)</c> of one device's rows, oldest first.</summary>
+    private static async Task<List<int?>> TtlsAsync(TimeSeriesHarness h, Guid device)
+        => (await h.RowsAsync("Test", device, "ts, TTL(reading) AS t")).OrderBy(r => r.GetValue<DateTimeOffset>("ts")).Select(r => r.GetValue<int?>("t")).ToList();
 }

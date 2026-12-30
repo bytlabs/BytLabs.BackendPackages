@@ -26,9 +26,26 @@ public interface ITimeSeriesRepository<TPoint, TSeriesKey>
 
     /// <summary>
     /// Appends several points, possibly spanning several series. Idempotent like
-    /// <see cref="AppendAsync"/>. The batch is not atomic: on failure some points may already be stored.
+    /// <see cref="AppendAsync(TPoint,CancellationToken)"/>. The batch is not atomic: on failure some points may already be stored.
     /// </summary>
     Task AppendBatchAsync(IReadOnlyCollection<TPoint> points, CancellationToken ct);
+
+    /// <summary>
+    /// Like <see cref="AppendAsync(TPoint,CancellationToken)"/>, for a point that is kept only until
+    /// <paramref name="expiresAt"/>.
+    /// </summary>
+    /// <remarks>
+    /// <c>null</c> means no expiry given: the series' configured retention applies, if it has one. A
+    /// point whose expiry is now or past is not written, and a stored copy of it is left as it is.
+    /// The time left is counted in whole seconds, rounded up, and the store may cap it.
+    /// </remarks>
+    Task AppendAsync(TPoint point, DateTimeOffset? expiresAt, CancellationToken ct);
+
+    /// <summary>
+    /// Like <see cref="AppendBatchAsync(IReadOnlyCollection{TPoint},CancellationToken)"/>, with an
+    /// expiry per point, as in <see cref="AppendAsync(TPoint,DateTimeOffset?,CancellationToken)"/>.
+    /// </summary>
+    Task AppendBatchAsync(IReadOnlyCollection<TPoint> points, Func<TPoint, DateTimeOffset?> expiresAt, CancellationToken ct);
 
     /// <summary>
     /// Reads one page of points of a series in the half-open window <c>[From, To)</c>.

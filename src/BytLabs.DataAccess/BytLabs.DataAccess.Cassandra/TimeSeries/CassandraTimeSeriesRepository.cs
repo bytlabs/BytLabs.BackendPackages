@@ -24,6 +24,9 @@ namespace BytLabs.DataAccess.Cassandra.TimeSeries;
 public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeSeriesRepository<TPoint, TKey>
     where TPoint : ITimeSeriesPoint<TKey>
 {
+    /// <summary>The longest TTL Cassandra takes: 20 years of 365 days.</summary>
+    private const int MaxTtlSeconds = 630_720_000;
+
     private readonly CassandraSessionFactory _sessions;
     private readonly PreparedStatementCache _statements;
     private readonly CassandraKeyspaceResolver _keyspaces;
@@ -32,6 +35,7 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
     private readonly CassandraDatabaseConfiguration _config;
     private readonly string _columnList;
     private readonly string _placeholders;
+    private readonly TimeProvider _clock;
 
     /// <summary>Initializes the repository.</summary>
     public CassandraTimeSeriesRepository(
@@ -40,7 +44,8 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
         CassandraKeyspaceResolver keyspaces,
         TimeSeriesTableMap<TPoint, TKey> map,
         TimeSeriesOptions options,
-        CassandraDatabaseConfiguration config)
+        CassandraDatabaseConfiguration config,
+        TimeProvider? clock = null)
     {
         GuardClause.ArgumentIsNotNull(sessions, nameof(sessions));
         GuardClause.ArgumentIsNotNull(statements, nameof(statements));
@@ -54,22 +59,34 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
         _map = map;
         _options = options;
         _config = config;
+        _clock = clock ?? TimeProvider.System;
         _columnList = string.Join(", ", map.Columns);
         _placeholders = string.Join(", ", map.Columns.Select(_ => "?"));
     }
 
     /// <inheritdoc />
-    public async Task AppendAsync(TPoint point, CancellationToken ct)
+    public Task AppendAsync(TPoint point, CancellationToken ct) => AppendAsync(point, expiresAt: null, ct);
+
+    /// <inheritdoc />
+    public async Task AppendAsync(TPoint point, DateTimeOffset? expiresAt, CancellationToken ct)
     {
         GuardClause.ArgumentIsNotNull(point!, nameof(point));
         ct.ThrowIfCancellationRequested();
 
-        var insert = await _statements.GetAsync(InsertCql(_keyspaces.ResolveCurrent()));
-        var statement = Bind(insert, point)
+        var ttl = TtlSeconds(expiresAt, _options.Ttl, _clock.GetUtcNow(), out var expired);
+        if (expired)
+            return;
+
+        var insert = await _statements.GetAsync(InsertCql(_keyspaces.ResolveCurrent(), ttl.HasValue));
+        var statement = Bind(insert, point, ttl)
             .SetConsistencyLevel(_sessions.Consistency)
             .SetIdempotence(true);
         await _sessions.GetSession().ExecuteAsync(statement);
     }
+
+    /// <inheritdoc />
+    public Task AppendBatchAsync(IReadOnlyCollection<TPoint> points, CancellationToken ct)
+        => AppendBatchAsync(points, _ => null, ct);
 
     /// <inheritdoc />
     /// <remarks>
@@ -77,25 +94,45 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
     /// of at most <c>MaxBatchSize</c> statements, with at most <c>MaxConcurrentWrites</c> batches in
     /// flight. If a batch fails, the others still complete and the first failure is rethrown.
     /// </remarks>
-    public async Task AppendBatchAsync(IReadOnlyCollection<TPoint> points, CancellationToken ct)
+    public async Task AppendBatchAsync(IReadOnlyCollection<TPoint> points, Func<TPoint, DateTimeOffset?> expiresAt, CancellationToken ct)
     {
         GuardClause.ArgumentIsNotNull(points, nameof(points));
+        GuardClause.ArgumentIsNotNull(expiresAt, nameof(expiresAt));
         if (points.Count == 0)
             return;
         ct.ThrowIfCancellationRequested();
 
-        var insert = await _statements.GetAsync(InsertCql(_keyspaces.ResolveCurrent()));
+        // One "now" for the whole call, so points with the same expiry get the same TTL.
+        var now = _clock.GetUtcNow();
+        var live = new List<(TPoint Point, int? Ttl)>(points.Count);
+        foreach (var point in points)
+        {
+            var ttl = TtlSeconds(expiresAt(point), _options.Ttl, now, out var expired);
+            if (!expired)
+                live.Add((point, ttl));
+        }
+
+        if (live.Count == 0)
+            return;
+
+        var keyspace = _keyspaces.ResolveCurrent();
+        var expiring = live.Any(row => row.Ttl.HasValue)
+            ? await _statements.GetAsync(InsertCql(keyspace, withTtl: true))
+            : null;
+        var lasting = live.Any(row => !row.Ttl.HasValue)
+            ? await _statements.GetAsync(InsertCql(keyspace, withTtl: false))
+            : null;
         var session = _sessions.GetSession();
         var maxBatch = Math.Max(1, _config.MaxBatchSize);
 
-        var batches = points
-            .GroupBy(PartitionOf, PartitionComparer.Instance)
+        var batches = live
+            .GroupBy(row => PartitionOf(row.Point), PartitionComparer.Instance)
             .SelectMany(group => group.Chunk(maxBatch))
             .Select(chunk =>
             {
                 var batch = new BatchStatement().SetBatchType(BatchType.Unlogged);
-                foreach (var point in chunk)
-                    batch.Add(Bind(insert, point));
+                foreach (var (point, ttl) in chunk)
+                    batch.Add(Bind(ttl.HasValue ? expiring! : lasting!, point, ttl));
                 batch.SetConsistencyLevel(_sessions.Consistency);
                 batch.SetIdempotence(true);
                 return batch;
@@ -119,15 +156,34 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
         await Task.WhenAll(writes);
     }
 
-    private string InsertCql(string keyspace)
-        => $"INSERT INTO {keyspace}.{_options.Table} ({_columnList}) VALUES ({_placeholders})"
-           + (_options.Ttl is { } ? " USING TTL ?" : string.Empty);
+    /// <summary>
+    /// The TTL to write one row with, or <c>null</c> for none: the time left until
+    /// <paramref name="expiresAt"/> when given, else <paramref name="tableTtl"/>. Whole seconds,
+    /// rounded up, at most the most Cassandra takes.
+    /// </summary>
+    /// <param name="expiresAt">The row's own expiry.</param>
+    /// <param name="tableTtl">The series' retention.</param>
+    /// <param name="now">The time the expiry is counted from.</param>
+    /// <param name="expired">The expiry is not after <paramref name="now"/>: the row must not be written.</param>
+    internal static int? TtlSeconds(DateTimeOffset? expiresAt, TimeSpan? tableTtl, DateTimeOffset now, out bool expired)
+    {
+        expired = expiresAt <= now;
+        if (expired || (expiresAt - now ?? tableTtl) is not { } left)
+            return null;
 
-    private BoundStatement Bind(PreparedStatement insert, TPoint point)
+        var seconds = left.Ticks / TimeSpan.TicksPerSecond + (left.Ticks % TimeSpan.TicksPerSecond > 0 ? 1 : 0);
+        return (int)Math.Min(seconds, MaxTtlSeconds);
+    }
+
+    private string InsertCql(string keyspace, bool withTtl)
+        => $"INSERT INTO {keyspace}.{_options.Table} ({_columnList}) VALUES ({_placeholders})"
+           + (withTtl ? " USING TTL ?" : string.Empty);
+
+    private BoundStatement Bind(PreparedStatement insert, TPoint point, int? ttl)
     {
         var values = _map.RowValues(point);
-        if (_options.Ttl is { } ttl)
-            values = values.Append((int)Math.Max(1, ttl.TotalSeconds)).ToArray();
+        if (ttl is { } seconds)
+            values = values.Append(seconds).ToArray();
         return insert.Bind(values);
     }
 
