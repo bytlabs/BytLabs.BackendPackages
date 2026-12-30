@@ -55,9 +55,15 @@ public sealed class KeyspacesRepositoryFixture : IAsyncLifetime
         // Connected first: when the sign-in fails, there is no keyspace for the cleanup to drop.
         Session = await Sessions.GetSessionAsync(CancellationToken.None);
         _keyspaceRequested = true;
-        await new CassandraSchemaManager(Config, new CassandraKeyspaceResolver(Config, null), Sessions, tables)
-            .EnsureTenantSchemaAsync(Tenant, CancellationToken.None);
+        await Manager(tables).EnsureTenantSchemaAsync(Tenant, CancellationToken.None);
     }
+
+    /// <summary>Empties <paramref name="tables"/> of the tenant; the tenant's other tables are left alone.</summary>
+    public Task ClearAsync(params ITimeSeriesTableDefinition[] tables)
+        => Manager(tables).ClearTenantAsync(Tenant, CancellationToken.None);
+
+    private CassandraSchemaManager Manager(ITimeSeriesTableDefinition[] tables)
+        => new(Config, new CassandraKeyspaceResolver(Config, null), Sessions, tables);
 
     public CassandraTimeSeriesRepository<TPoint, TKey> Repository<TPoint, TKey>(TimeSeriesTableMap<TPoint, TKey> map)
         where TPoint : ITimeSeriesPoint<TKey>
@@ -215,6 +221,34 @@ public sealed class KeyspacesRepositoryChecks(KeyspacesRepositoryFixture keyspac
 
         output.WriteLine($"{left.Count} rows left after {watch.Elapsed.TotalSeconds:F1} s");
         left.Should().Equal(points.Where((_, i) => i is < 100 or >= 2300).Select(p => p.Timestamp));
+    });
+
+    [KeyspacesFact]
+    public Task Clear_a_tenant_through_the_package() => Guarded(async () =>
+    {
+        // Only this check's table is registered with the manager that clears.
+        var table = Table<GrowingReading>("t_clear");
+        await keyspaces.EnsureSchemaAsync(table);
+        var repository = keyspaces.Repository(table);
+
+        var key = new SensorKey(Guid.NewGuid(), "temp");
+        var at = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 60);
+        Task<IReadOnlyList<GrowingReading>> ReadAsync() => repository.LatestAsync(key, 10, at, CancellationToken.None);
+
+        await repository.AppendAsync(new GrowingReading(key.DeviceId, key.Channel, at, 1), CancellationToken.None);
+        (await ReadAsync()).Should().ContainSingle();
+
+        var watch = Stopwatch.StartNew();
+        await keyspaces.ClearAsync(table);
+        output.WriteLine($"Cleared in {watch.Elapsed.TotalSeconds:F1} s");
+
+        (await ReadAsync()).Should().BeEmpty();
+
+        // The same repository, with the statements it prepared before the table was made again.
+        var after = new GrowingReading(key.DeviceId, key.Channel, at.AddSeconds(1), 2);
+        await repository.AppendAsync(after, CancellationToken.None);
+        (await ReadAsync()).Should().Equal(after);
+        await TtlShouldBeOnAsync("t_clear", at);
     });
 
     /// <summary>Keyspaces refuses a row's TTL unless the table has TTL switched on.</summary>

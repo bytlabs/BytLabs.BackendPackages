@@ -81,6 +81,80 @@ public class SchemaManagerTests(CassandraFixture cassandra)
     }
 
     [Fact, Trait("Category", "Cassandra")]
+    public async Task Clear_empties_every_table_of_one_tenant()
+    {
+        using var h = new Clearing(cassandra, "bytlabs_clear");
+        await h.Manager.EnsureAllTenantsAsync(CancellationToken.None);
+        await h.WriteAsync("Test");
+        await h.WriteAsync("Other");
+        // A table that is not registered on this source.
+        await h.ExecuteAsync($"CREATE TABLE IF NOT EXISTS {h.Keyspace("Test")}.by_hand (id int PRIMARY KEY)");
+        await h.ExecuteAsync($"INSERT INTO {h.Keyspace("Test")}.by_hand (id) VALUES (1)");
+
+        await h.Manager.ClearTenantAsync("Test", CancellationToken.None);
+
+        (await h.CountsAsync("Test")).Should().Equal(0, 0);
+        (await h.CountsAsync("Other")).Should().Equal(1, 1);
+        (await h.ExecuteAsync($"SELECT id FROM {h.Keyspace("Test")}.by_hand")).Should().ContainSingle();
+
+        // The same repositories, with their prepared statements, go on working.
+        await h.WriteAsync("Test");
+        (await h.CountsAsync("Test")).Should().Equal(1, 1);
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task Clear_a_tenant_without_a_schema_makes_it()
+    {
+        using var h = new Clearing(cassandra, "bytlabs_clearnew");
+
+        await h.Manager.ClearTenantAsync("Test", CancellationToken.None);
+
+        var rows = await h.ExecuteAsync(
+            $"SELECT table_name FROM system_schema.tables WHERE keyspace_name = '{h.Keyspace("Test")}'");
+        rows.Select(r => r.GetValue<string>("table_name")).Should().BeEquivalentTo("c_one", "c_two");
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task Clear_of_an_unknown_tenant_throws_and_deletes_nothing()
+    {
+        using var h = new Clearing(cassandra, "bytlabs_clearunknown");
+        await h.Manager.EnsureAllTenantsAsync(CancellationToken.None);
+        await h.WriteAsync("Test");
+
+        var act = () => h.Manager.ClearTenantAsync("test", CancellationToken.None);
+
+        await act.Should().ThrowAsync<InfrastructureException>().WithMessage("*'test'*");
+        (await h.CountsAsync("Test")).Should().Equal(1, 1);
+    }
+
+    // Amazon Keyspaces drops and creates tables in the background, and a clear can have stopped in between.
+    [Theory]
+    // Stopped while the table was being dropped: nothing is sent until it is gone.
+    [InlineData(new[] { "DELETING", "DELETING", null, "CREATING", "ACTIVE" }, 1, 2)]
+    [InlineData(new[] { "ACTIVE", "ACTIVE" }, 1, 0)]
+    // Listed as before for a moment after the drop, then gone: it is created again.
+    [InlineData(new[] { "ACTIVE", "DELETING", null, "ACTIVE" }, 2, 0)]
+    public async Task A_table_is_created_until_it_is_active(string?[] statuses, int creates, int readsBeforeCreate)
+    {
+        var reads = 0;
+        var sent = new List<int>();
+
+        await CassandraSchemaManager.CreateUntilActiveAsync(
+            () => Task.FromResult(statuses[reads++]),
+            () =>
+            {
+                // The reads after the first one that found the table no longer being dropped.
+                sent.Add(Math.Max(0, reads - 1));
+                return Task.CompletedTask;
+            },
+            "t", TimeSpan.FromMinutes(1), TimeSpan.Zero, CancellationToken.None);
+
+        sent.Should().HaveCount(creates);
+        sent[0].Should().Be(readsBeforeCreate);
+        reads.Should().Be(statuses.Length);
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
     public async Task A_missing_column_is_added()
     {
         using var h = new Schema(cassandra, "bytlabs_add");
@@ -380,6 +454,57 @@ public class SchemaManagerTests(CassandraFixture cassandra)
         var builder = new TimeSeriesOptionsBuilder<TPoint, TKey>().Table("growing");
         configure?.Invoke(builder);
         return new TimeSeriesTableMap<TPoint, TKey>(builder.Build());
+    }
+
+    /// <summary>Two tables on a source with two tenants.</summary>
+    private sealed class Clearing : IDisposable
+    {
+        private static readonly DateTimeOffset At = new(2026, 4, 1, 0, 0, 0, TimeSpan.Zero);
+        private static readonly Guid Device = Guid.NewGuid();
+
+        private readonly CassandraDatabaseConfiguration _config;
+        private readonly CassandraSessionFactory _sessions;
+        private readonly TestTenants _current = new("Test");
+        private readonly CassandraTimeSeriesRepository<SensorReading, SensorKey> _one;
+        private readonly CassandraTimeSeriesRepository<GrowingReading, SensorKey> _two;
+
+        public Clearing(CassandraFixture cassandra, string prefix)
+        {
+            _config = cassandra.Config(prefix, "Test", "Other");
+            _sessions = new CassandraSessionFactory(_config);
+            var one = new TimeSeriesTableMap<SensorReading, SensorKey>(
+                new TimeSeriesOptionsBuilder<SensorReading, SensorKey>().Table("c_one").Build());
+            var two = new TimeSeriesTableMap<GrowingReading, SensorKey>(
+                new TimeSeriesOptionsBuilder<GrowingReading, SensorKey>().Table("c_two").Build());
+            Manager = new CassandraSchemaManager(_config, new CassandraKeyspaceResolver(_config, null), _sessions, [one, two]);
+            var statements = new PreparedStatementCache(_sessions);
+            var resolver = new CassandraKeyspaceResolver(_config, _current);
+            _one = new(_sessions, statements, resolver, one, one.Options, _config);
+            _two = new(_sessions, statements, resolver, two, two.Options, _config);
+        }
+
+        public CassandraSchemaManager Manager { get; }
+
+        public string Keyspace(string tenant) => new CassandraKeyspaceResolver(_config, null).ResolveFor(tenant);
+
+        public Task<RowSet> ExecuteAsync(string cql) => _sessions.ExecuteAsync(new SimpleStatement(cql), CancellationToken.None);
+
+        public async Task WriteAsync(string tenant)
+        {
+            _current.Current = tenant;
+            await _one.AppendAsync(new SensorReading(Device, "temp", At, 1), CancellationToken.None);
+            await _two.AppendAsync(new GrowingReading(Device, "temp", At, 2), CancellationToken.None);
+        }
+
+        public async Task<long[]> CountsAsync(string tenant)
+        {
+            var counts = new List<long>();
+            foreach (var table in new[] { "c_one", "c_two" })
+                counts.Add((await ExecuteAsync($"SELECT COUNT(*) FROM {Keyspace(tenant)}.{table}")).Single().GetValue<long>(0));
+            return counts.ToArray();
+        }
+
+        public void Dispose() => _sessions.Dispose();
     }
 
     /// <summary>One tenant keyspace with its own session, as one process would have.</summary>

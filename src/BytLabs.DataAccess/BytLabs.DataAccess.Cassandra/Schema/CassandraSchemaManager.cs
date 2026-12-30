@@ -13,8 +13,8 @@ namespace BytLabs.DataAccess.Cassandra.Schema;
 /// </summary>
 /// <remarks>
 /// Use <see cref="EnsureTenantSchemaAsync"/> when onboarding a tenant, or <see cref="GenerateCql"/>
-/// to apply the same DDL out of band in production. Offboarding a tenant is <c>DROP KEYSPACE</c>;
-/// there is deliberately no API for it.
+/// to apply the same DDL out of band in production. <see cref="ClearTenantAsync"/> empties a tenant's tables;
+/// removing the keyspace itself is <c>DROP KEYSPACE</c>, and there is deliberately no API for that.
 /// <see cref="GenerateCql"/> only creates: it gives no <c>ALTER TABLE</c> for the columns a type has gained,
 /// and on Keyspaces it does not switch TTL on for a table that already exists without it.
 /// </remarks>
@@ -34,6 +34,23 @@ public interface ICassandraSchemaManager
 
     /// <summary>Runs <see cref="EnsureTenantSchemaAsync"/> for every configured tenant.</summary>
     Task EnsureAllTenantsAsync(CancellationToken ct);
+
+    /// <summary>
+    /// Deletes every row of every registered table of one tenant. <b>This cannot be undone.</b> Other tenants,
+    /// and tables not registered on this source, are left alone.
+    /// </summary>
+    /// <remarks>
+    /// Creates the schema first where it is missing, as <see cref="EnsureTenantSchemaAsync"/> does. Apache Cassandra
+    /// truncates each table. Amazon Keyspaces has no truncate: each table is dropped and created again as this
+    /// source defines it, so settings changed by hand on it (capacity mode, point-in-time recovery, tags) and columns
+    /// the point type no longer has are lost, and reads and writes of the tenant fail until it is back. Stop the
+    /// tenant's writes first: a row written while this runs may or may not survive. When it fails or is cancelled,
+    /// some tables may already be empty, or one missing; calling it again, or
+    /// <see cref="EnsureTenantSchemaAsync"/>, puts that right.
+    /// </remarks>
+    /// <exception cref="InfrastructureException">The tenant may not use this source (nothing is deleted), or as for
+    /// <see cref="EnsureTenantSchemaAsync"/>.</exception>
+    Task ClearTenantAsync(string tenantId, CancellationToken ct);
 }
 
 /// <summary>
@@ -81,8 +98,34 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
     public async Task EnsureTenantSchemaAsync(string tenantId, CancellationToken ct)
     {
         var keyspace = _keyspaces.ResolveFor(tenantId);
-        var session = await _sessions.GetSessionAsync(ct);
+        await EnsureSchemaAsync(await _sessions.GetSessionAsync(ct), keyspace, ct);
+    }
 
+    /// <inheritdoc />
+    public async Task ClearTenantAsync(string tenantId, CancellationToken ct)
+    {
+        var keyspace = _keyspaces.ResolveFor(tenantId);
+        var session = await _sessions.GetSessionAsync(ct);
+        await EnsureSchemaAsync(session, keyspace, ct);
+
+        // Two point types can share a table.
+        foreach (var sameTable in _tables.GroupBy(t => t.Table, StringComparer.Ordinal))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (_config.Flavor != CassandraFlavor.Keyspaces)
+            {
+                await SchemaAsync(session, $"TRUNCATE TABLE {keyspace}.{sameTable.Key}", ct);
+                continue;
+            }
+
+            await RecreateTableAsync(session, keyspace, sameTable.First(), ct);
+            foreach (var other in sameTable.Skip(1))
+                await AddMissingColumnsAsync(session, keyspace, other, ct);
+        }
+    }
+
+    private async Task EnsureSchemaAsync(ISession session, string keyspace, CancellationToken ct)
+    {
         await SchemaAsync(session, KeyspaceCql(keyspace), ct);
         if (_config.Flavor == CassandraFlavor.Keyspaces)
             await WaitForKeyspaceAsync(session, keyspace, ct);
@@ -90,8 +133,7 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
         foreach (var table in _tables)
         {
             ct.ThrowIfCancellationRequested();
-            await SchemaAsync(session, table.CreateTableCql(keyspace, _config.Flavor), ct);
-            await WaitForTableAsync(session, keyspace, table.Table, ct);
+            await CreateTableAsync(session, keyspace, table, ct);
             await AddMissingColumnsAsync(session, keyspace, table, ct);
         }
     }
@@ -106,6 +148,76 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
     private string KeyspaceCql(string keyspace) => _config.Flavor == CassandraFlavor.Keyspaces
         ? $"CREATE KEYSPACE IF NOT EXISTS {keyspace} WITH replication = {{'class':'SingleRegionStrategy'}}"
         : $"CREATE KEYSPACE IF NOT EXISTS {keyspace} WITH replication = {{'class':'SimpleStrategy','replication_factor':{_config.Schema.ReplicationFactor}}}";
+
+    private async Task CreateTableAsync(ISession session, string keyspace, ITimeSeriesTableDefinition table, CancellationToken ct)
+    {
+        Task CreateAsync() => SchemaAsync(session, table.CreateTableCql(keyspace, _config.Flavor), ct);
+
+        // Apache Cassandra has nothing to wait for.
+        if (_config.Flavor != CassandraFlavor.Keyspaces)
+        {
+            await CreateAsync();
+            return;
+        }
+
+        await CreateUntilActiveAsync(() => ReadTableStatusAsync(session, keyspace, table.Table, ct), CreateAsync,
+            $"{keyspace}.{table.Table}", _config.Schema.ActivePollTimeout, PollInterval, ct);
+    }
+
+    /// <summary>
+    /// Creates an Amazon Keyspaces table and waits until it is ACTIVE. One that is still being dropped, as after a
+    /// <see cref="ClearTenantAsync"/> that stopped halfway, is waited out first; one that goes missing while it is
+    /// waited for is created again.
+    /// </summary>
+    /// <param name="readStatus">The table's status, <c>null</c> when it is not listed.</param>
+    /// <param name="create">Sends <c>CREATE TABLE IF NOT EXISTS</c>.</param>
+    /// <param name="table">The table, for the error messages.</param>
+    /// <param name="limit">How long each of the two waits may take.</param>
+    /// <param name="pollInterval">The pause between looks.</param>
+    /// <param name="ct">Cancels the waits.</param>
+    internal static async Task CreateUntilActiveAsync(Func<Task<string?>> readStatus, Func<Task> create, string table,
+        TimeSpan limit, TimeSpan pollInterval, CancellationToken ct)
+    {
+        static bool Is(string? status, string expected) => string.Equals(status, expected, StringComparison.OrdinalIgnoreCase);
+
+        await WaitAsync(async () =>
+        {
+            var status = await readStatus();
+            return (!Is(status, "DELETING"), status!);
+        }, $"Amazon Keyspaces table {table} was not dropped", limit, pollInterval, ct);
+
+        await create();
+        await WaitAsync(async () =>
+        {
+            var status = await readStatus();
+            if (status == null || Is(status, "DELETED"))
+                await create();
+            return (IsActive(status), status ?? "missing");
+        }, $"Amazon Keyspaces table {table} did not become ACTIVE", limit, pollInterval, ct);
+    }
+
+    // Amazon Keyspaces has no TRUNCATE. The gate is held from the drop to the create, so that no other schema
+    // statement of this source comes between them; nothing called while it is held may take it again.
+    private async Task RecreateTableAsync(ISession session, string keyspace, ITimeSeriesTableDefinition table, CancellationToken ct)
+    {
+        await _schemaGate.WaitAsync(ct);
+        try
+        {
+            await SendAsync(session, $"DROP TABLE IF EXISTS {keyspace}.{table.Table}", ct);
+            await WaitAsync(async () =>
+            {
+                var status = await ReadTableStatusAsync(session, keyspace, table.Table, ct);
+                return (status == null, status!);
+            }, $"Amazon Keyspaces table {keyspace}.{table.Table} was not dropped", ct);
+            await SendAsync(session, table.CreateTableCql(keyspace, _config.Flavor), ct);
+        }
+        finally
+        {
+            _schemaGate.Release();
+        }
+
+        await WaitForTableAsync(session, keyspace, table.Table, ct);
+    }
 
     /// <summary>
     /// Sends a schema change. Refused as one too many at once, it is sent again after
@@ -254,17 +366,23 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
         await _schemaGate.WaitAsync(ct);
         try
         {
-            var limit = _config.Schema.ActivePollTimeout;
-            // Idempotent: a CREATE has IF NOT EXISTS, and an ALTER refused because the first one was done after
-            // all is accepted by AlterUntilAddedAsync.
-            await SendSchemaAsync(
-                () => CassandraSessionFactory.ExecuteAsync(session, new SimpleStatement(cql).SetIdempotence(true), Deadline.After(limit), ct),
-                limit, PollInterval, ct);
+            await SendAsync(session, cql, ct);
         }
         finally
         {
             _schemaGate.Release();
         }
+    }
+
+    // Only with the gate held. Idempotent: a CREATE has IF NOT EXISTS, a DROP IF EXISTS, a TRUNCATE leaves a table
+    // empty however often it is sent, and an ALTER refused because the first one was done after all is accepted by
+    // AlterUntilAddedAsync.
+    private Task SendAsync(ISession session, string cql, CancellationToken ct)
+    {
+        var limit = _config.Schema.ActivePollTimeout;
+        return SendSchemaAsync(
+            () => CassandraSessionFactory.ExecuteAsync(session, new SimpleStatement(cql).SetIdempotence(true), Deadline.After(limit), ct),
+            limit, PollInterval, ct);
     }
 
     private Task<RowSet> ReadAsync(ISession session, SimpleStatement statement, CancellationToken ct)
@@ -313,17 +431,21 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
             }
         }, $"Amazon Keyspaces column {column} of table {keyspace}.{table} did not become usable", ct);
 
-    private async Task WaitAsync(Func<Task<(bool Done, string Last)>> check, string failure, CancellationToken ct)
+    private Task WaitAsync(Func<Task<(bool Done, string Last)>> check, string failure, CancellationToken ct)
+        => WaitAsync(check, failure, _config.Schema.ActivePollTimeout, PollInterval, ct);
+
+    private static async Task WaitAsync(Func<Task<(bool Done, string Last)>> check, string failure, TimeSpan limit,
+        TimeSpan pollInterval, CancellationToken ct)
     {
-        var deadline = DateTimeOffset.UtcNow + _config.Schema.ActivePollTimeout;
+        var deadline = DateTimeOffset.UtcNow + limit;
         while (true)
         {
             var (done, last) = await check();
             if (done)
                 return;
             if (DateTimeOffset.UtcNow >= deadline)
-                throw new InfrastructureException($"{failure} within {_config.Schema.ActivePollTimeout} (last status: {last}).");
-            await Task.Delay(PollInterval, ct);
+                throw new InfrastructureException($"{failure} within {limit} (last status: {last}).");
+            await Task.Delay(pollInterval, ct);
         }
     }
 }
