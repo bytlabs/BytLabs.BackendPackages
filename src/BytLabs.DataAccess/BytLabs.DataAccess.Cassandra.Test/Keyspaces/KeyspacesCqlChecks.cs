@@ -374,11 +374,18 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
         await Session.ExecuteAsync(Batch("t_batch", "thirty", 0, 30));
         (await ReadAsync("t_batch", "thirty")).Should().HaveCount(30);
 
-        var tooMany = () => Session.ExecuteAsync(Batch("t_batch", "thirty_one", 0, 31));
+        // An observation: what one more statement than the documented limit does. Real Keyspaces took 31.
+        try
+        {
+            await Session.ExecuteAsync(Batch("t_batch", "thirty_one", 0, 31));
+        }
+        catch (InvalidQueryException e)
+        {
+            Print($"31 statements in a batch: REFUSED ({e.Message}).");
+            return;
+        }
 
-        var refusal = (await tooMany.Should().ThrowAsync<InvalidQueryException>("Keyspaces allows 30 statements in a batch")).Which;
-        Print($"31 refused: {refusal.Message}");
-        (await ReadAsync("t_batch", "thirty_one")).Should().BeEmpty();
+        Print($"31 statements in a batch: ACCEPTED; {(await ReadAsync("t_batch", "thirty_one")).Count} rows stored.");
     });
 
     /// <summary>
