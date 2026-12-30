@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using BytLabs.DataAccess.Cassandra.Configuration;
 
 namespace BytLabs.DataAccess.Cassandra.Test.Keyspaces;
@@ -62,5 +63,23 @@ public sealed class KeyspacesSettings
                || string.IsNullOrWhiteSpace(settings.Password)
             ? null
             : settings;
+    }
+}
+
+/// <summary>
+/// Takes the log-in and the AWS account number out of a message before it is printed or thrown.
+/// A Keyspaces user name is <c>{iam-user}-at-{12-digit account}</c>, and permission errors name an ARN.
+/// </summary>
+public static class KeyspacesRedaction
+{
+    public static string Mask(string? text, string? username, string? password)
+    {
+        var masked = text ?? string.Empty;
+        // The user name first: once its digits are masked it would no longer be found.
+        if (!string.IsNullOrEmpty(username))
+            masked = masked.Replace(username, "<user>", StringComparison.OrdinalIgnoreCase);
+        if (!string.IsNullOrEmpty(password))
+            masked = masked.Replace(password, "<password>", StringComparison.Ordinal);
+        return Regex.Replace(masked, "[0-9]{12,}", "<account>");
     }
 }

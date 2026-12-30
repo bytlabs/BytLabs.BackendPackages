@@ -25,7 +25,11 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
     ];
 
     private CassandraSessionFactory? _sessions;
+    private KeyspacesSettings? _settings;
     private bool _keyspaceRequested;
+
+    /// <summary>Bucket of every row the checks write.</summary>
+    public static readonly DateTimeOffset Bucket = new(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
 
     public string Keyspace { get; } = "bytlabs_check_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(3)).ToLowerInvariant();
 
@@ -36,15 +40,30 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
     /// <summary>Table name to the time from <c>CREATE TABLE</c> until it read <c>ACTIVE</c>.</summary>
     public Dictionary<string, TimeSpan> TableCreation { get; } = new();
 
+    /// <summary>The TTL rows, written at the end of the setup so that the two 15 s waits pass together.</summary>
+    public Task<TtlProbe> TtlProbe { get; private set; } = null!;
+
+    public Task<TtlProbe> TtlOffProbe { get; private set; } = null!;
+
+    /// <summary>Every message that is printed or thrown goes through here.</summary>
+    public string Mask(string? text) => KeyspacesRedaction.Mask(text, _settings?.Username, _settings?.Password);
+
+    /// <summary>
+    /// The error as one masked exception, with no inner exception: a driver error can name the user
+    /// (<c>user-at-account</c>) or an ARN, and both hold the AWS account number.
+    /// </summary>
+    public Exception Masked(string what, Exception e)
+        => new InvalidOperationException(Mask($"{what}: {e.GetType().Name}: {e.Message}\n{e.StackTrace}"));
+
     public async Task InitializeAsync()
     {
-        var settings = KeyspacesSettings.TryLoad();
-        if (settings == null)
+        _settings = KeyspacesSettings.TryLoad();
+        if (_settings == null)
             return;
 
-        _sessions = new CassandraSessionFactory(settings.ToConfig("bytlabs_check"));
         try
         {
+            _sessions = new CassandraSessionFactory(_settings.ToConfig("bytlabs_check"));
             var watch = Stopwatch.StartNew();
             _keyspaceRequested = true;
             await Session.ExecuteAsync(new SimpleStatement(
@@ -57,10 +76,8 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
                 // The same table without the TTL property, for Ttl_without_the_table_property.
                 .Append((Name: "t_ttl_off", Cql: TableCql("t_ttl_off", ttlProperty: false)))
                 // Shaped like truck_points of the design, for Row_of_12_points_is_one_write.
-                .Append((Name: "t_points_row", Cql:
-                    $"CREATE TABLE {Keyspace}.t_points_row (company text, truck_key text, bucket timestamp, ts timestamp, d text, " +
-                    "b blob, received_at timestamp, stored_at timestamp, PRIMARY KEY ((company, truck_key, bucket), ts, d)) " +
-                    "WITH CLUSTERING ORDER BY (ts DESC, d ASC)" + TtlProperty));
+                .Append((Name: "t_points_row", Cql: PointsTableCql("t_points_row")))
+                .Append((Name: "t_points_row_11", Cql: PointsTableCql("t_points_row_11")));
 
             var created = await Task.WhenAll(tables.Select(async table =>
             {
@@ -71,11 +88,25 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
             }));
             foreach (var (name, elapsed) in created)
                 TableCreation[name] = elapsed;
+
+            TtlProbe = ProbeTtlAsync("t_ttl", withRowThatStays: true);
+            TtlOffProbe = ProbeTtlAsync("t_ttl_off", withRowThatStays: false);
+            // Finished here so nothing runs beside a check; an error is left for the check that awaits it.
+            await Task.WhenAll(TtlProbe, TtlOffProbe).ContinueWith(_ => { });
         }
-        catch
+        catch (Exception e)
         {
-            await DisposeAsync();
-            throw;
+            var error = Masked("Keyspaces setup failed", e);
+            try
+            {
+                await DisposeAsync();
+            }
+            catch (Exception cleanup)
+            {
+                throw new InvalidOperationException($"{error.Message}\nThe cleanup failed too: {Mask(cleanup.Message)}");
+            }
+
+            throw error;
         }
     }
 
@@ -99,7 +130,7 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
                         }
                         catch (DriverException e)
                         {
-                            return e.Message;
+                            return Mask(e.Message);
                         }
                     },
                     error => error == null,
@@ -108,6 +139,10 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
                 await WaitAsync(KeyspaceExistsAsync, exists => !exists, SchemaLimit,
                     _ => $"keyspace {Keyspace} to be gone (check it by hand)");
             }
+        }
+        catch (Exception e)
+        {
+            throw Masked($"Cleanup of keyspace {Keyspace} failed (check it by hand)", e);
         }
         finally
         {
@@ -120,6 +155,33 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
         => $"CREATE TABLE {Keyspace}.{table} (k text, bucket timestamp, ts timestamp, d text, v int, b blob, " +
            "PRIMARY KEY ((k, bucket), ts, d)) WITH CLUSTERING ORDER BY (ts DESC, d ASC)" +
            (ttlProperty ? TtlProperty : string.Empty);
+
+    private string PointsTableCql(string table)
+        => $"CREATE TABLE {Keyspace}.{table} (company text, truck_key text, bucket timestamp, ts timestamp, d text, " +
+           "b blob, received_at timestamp, stored_at timestamp, PRIMARY KEY ((company, truck_key, bucket), ts, d)) " +
+           "WITH CLUSTERING ORDER BY (ts DESC, d ASC)" + TtlProperty;
+
+    /// <summary>Writes a row with a 5 s TTL (and one without), and reads the partition at once.</summary>
+    private async Task<TtlProbe> ProbeTtlAsync(string table, bool withRowThatStays)
+    {
+        var insert = $"INSERT INTO {Keyspace}.{table} (k, bucket, ts, d) VALUES (?, ?, ?, ?)";
+        var sinceWritten = Stopwatch.StartNew();
+        try
+        {
+            await Session.ExecuteAsync(new SimpleStatement(insert + " USING TTL 5", "a", Bucket, Bucket, "expires"));
+        }
+        catch (InvalidQueryException e)
+        {
+            return new TtlProbe(sinceWritten, [], Mask(e.Message));
+        }
+
+        if (withRowThatStays)
+            await Session.ExecuteAsync(new SimpleStatement(insert, "a", Bucket, Bucket.AddSeconds(1), "stays"));
+
+        var rows = await Session.ExecuteAsync(new SimpleStatement(
+            $"SELECT d FROM {Keyspace}.{table} WHERE k = ? AND bucket = ?", "a", Bucket));
+        return new TtlProbe(sinceWritten, rows.Select(r => r.GetValue<string>("d")).ToList(), null);
+    }
 
     public async Task<string?> TableStatusAsync(string table)
     {
@@ -156,6 +218,20 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
 }
 
 /// <summary>
+/// A TTL write: the time since it, what a read at once found, and why it was refused, if it was.
+/// </summary>
+public sealed record TtlProbe(Stopwatch SinceWritten, List<string> ReadAtOnce, string? Refusal)
+{
+    /// <summary>Waits until 15 s have passed since the write.</summary>
+    public async Task WaitForExpiryAsync()
+    {
+        var left = TimeSpan.FromSeconds(15) - SinceWritten.Elapsed;
+        if (left > TimeSpan.Zero)
+            await Task.Delay(left);
+    }
+}
+
+/// <summary>
 /// What the time-series design needs from real Amazon Keyspaces, in plain CQL through the driver.
 /// The Cassandra container cannot show where Keyspaces differs, so these run by hand with a log-in.
 /// </summary>
@@ -163,18 +239,18 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
 public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOutputHelper output)
     : IClassFixture<KeyspacesCheckFixture>
 {
-    private static readonly DateTimeOffset Bucket = new(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
+    private static readonly DateTimeOffset Bucket = KeyspacesCheckFixture.Bucket;
 
     private ISession Session => keyspaces.Session;
 
     [KeyspacesFact]
-    public async Task Keyspace_and_table_become_active()
+    public Task Keyspace_and_table_become_active() => Guarded(async () =>
     {
-        output.WriteLine($"Keyspace {keyspaces.Keyspace} ready after {keyspaces.KeyspaceCreation.TotalSeconds:0.0} s.");
+        Print($"Keyspace {keyspaces.Keyspace} ready after {keyspaces.KeyspaceCreation.TotalSeconds:0.0} s.");
         keyspaces.TableCreation.Should().NotBeEmpty();
         foreach (var (table, elapsed) in keyspaces.TableCreation.OrderBy(t => t.Value))
         {
-            output.WriteLine($"Table {table} ACTIVE after {elapsed.TotalSeconds:0.0} s.");
+            Print($"Table {table} ACTIVE after {elapsed.TotalSeconds:0.0} s.");
             (await keyspaces.TableStatusAsync(table)).Should().Be("ACTIVE", "that is the status of {0}", table);
         }
 
@@ -183,48 +259,49 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
         {
             var rows = await Session.ExecuteAsync(new SimpleStatement(
                 "SELECT status FROM system_schema_mcs.keyspaces WHERE keyspace_name = ?", keyspaces.Keyspace));
-            output.WriteLine($"system_schema_mcs.keyspaces status column: {rows.FirstOrDefault()?.GetValue<string>("status") ?? "null"}");
+            Print($"system_schema_mcs.keyspaces status column: {rows.FirstOrDefault()?.GetValue<string>("status") ?? "null"}");
         }
         catch (InvalidQueryException e)
         {
-            output.WriteLine($"system_schema_mcs.keyspaces has NO usable status column: {e.Message}");
+            Print($"system_schema_mcs.keyspaces has NO usable status column: {e.Message}");
         }
-    }
+    });
 
     [KeyspacesFact]
-    public async Task Ttl_per_row_is_kept_and_expired_rows_are_not_returned()
+    public Task Ttl_per_row_is_kept_and_expired_rows_are_not_returned() => Guarded(async () =>
     {
-        await Session.ExecuteAsync(Insert("t_ttl", "a", Bucket, "expires", ttlSeconds: 5));
-        await Session.ExecuteAsync(Insert("t_ttl", "a", Bucket.AddSeconds(1), "stays"));
+        var probe = await keyspaces.TtlProbe;
+        probe.Refusal.Should().BeNull("the table has TTL switched on");
+        probe.ReadAtOnce.Should().BeEquivalentTo(["expires", "stays"], "both rows are there before the TTL ends");
 
-        await Task.Delay(TimeSpan.FromSeconds(15));
+        await probe.WaitForExpiryAsync();
 
         var rows = await ReadAsync("t_ttl", "a");
         rows.Select(r => r.GetValue<string>("d")).Should().Equal("stays");
-    }
+    });
 
     [KeyspacesFact]
-    public async Task Ttl_without_the_table_property()
+    public Task Ttl_without_the_table_property() => Guarded(async () =>
     {
-        try
+        var probe = await keyspaces.TtlOffProbe;
+        if (probe.Refusal != null)
         {
-            await Session.ExecuteAsync(Insert("t_ttl_off", "a", Bucket, "expires", ttlSeconds: 5));
-        }
-        catch (InvalidQueryException e)
-        {
-            output.WriteLine($"REFUSED: {e.Message}");
+            Print($"REFUSED: {probe.Refusal}");
             return;
         }
 
-        await Task.Delay(TimeSpan.FromSeconds(15));
+        probe.ReadAtOnce.Should().Equal(["expires"], "an accepted row is there before the TTL ends");
+
+        await probe.WaitForExpiryAsync();
+
         var left = (await ReadAsync("t_ttl_off", "a")).Count;
-        output.WriteLine(left == 0
+        Print(left == 0
             ? "ACCEPTED and honoured: the row was gone after 15 s."
             : "ACCEPTED but IGNORED: the row was still there after 15 s.");
-    }
+    });
 
     [KeyspacesFact]
-    public async Task Reads_in_both_orders()
+    public Task Reads_in_both_orders() => Guarded(async () =>
     {
         for (var i = 0; i < 10; i++)
             await Session.ExecuteAsync(Insert("t_reads", "a", Bucket.AddSeconds(i), "d", v: i));
@@ -236,10 +313,10 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
         (await Values("ASC")).Should().Equal(expected);
         expected.Reverse();
         (await Values("DESC")).Should().Equal(expected);
-    }
+    });
 
     [KeyspacesFact]
-    public async Task Paging_returns_every_row_once()
+    public Task Paging_returns_every_row_once() => Guarded(async () =>
     {
         await FillAsync("t_paging", "a", 2500);
 
@@ -260,22 +337,24 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
             watch.Elapsed.Should().BeLessThan(TimeSpan.FromMinutes(2), "paging must end; pages so far: {0}", string.Join(", ", pageSizes));
         } while (state != null);
 
-        output.WriteLine($"Page sizes: {string.Join(", ", pageSizes)}");
+        Print($"Page sizes: {string.Join(", ", pageSizes)}");
+        pageSizes.Should().HaveCountGreaterThan(1, "2,500 rows do not fit one page of 1,000");
+        pageSizes.Should().OnlyContain(size => size <= 1000);
         seen.Should().HaveCount(2500);
         seen.Distinct().Should().HaveCount(2500);
-    }
+    });
 
     [KeyspacesFact]
-    public async Task Unset_fields_read_back_as_null()
+    public Task Unset_fields_read_back_as_null() => Guarded(async () =>
     {
         await Session.ExecuteAsync(Insert("t_unset", "a", Bucket, "d", v: Unset.Value));
 
         var row = (await ReadAsync("t_unset", "a")).Should().ContainSingle().Subject;
         row.GetValue<int?>("v").Should().BeNull();
-    }
+    });
 
     [KeyspacesFact]
-    public async Task Unlogged_batch_of_30()
+    public Task Unlogged_batch_of_30() => Guarded(async () =>
     {
         await Session.ExecuteAsync(Batch("t_batch", "thirty", 0, 30));
         (await ReadAsync("t_batch", "thirty")).Should().HaveCount(30);
@@ -283,50 +362,79 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
         var tooMany = () => Session.ExecuteAsync(Batch("t_batch", "thirty_one", 0, 31));
 
         var refusal = (await tooMany.Should().ThrowAsync<InvalidQueryException>("Keyspaces allows 30 statements in a batch")).Which;
-        output.WriteLine($"31 refused: {refusal.Message}");
+        Print($"31 refused: {refusal.Message}");
         (await ReadAsync("t_batch", "thirty_one")).Should().BeEmpty();
-    }
+    });
 
     /// <summary>
     /// The size is arithmetic by Amazon's formula, not what Amazon billed: the driver does not report
-    /// consumed capacity. The hash length of 16 characters is an assumption; the design does not fix it.
+    /// consumed capacity. So 100 rows of 12 points and 100 of 11 are written, each size to a table of
+    /// its own, and the billed write units are read per table from CloudWatch afterwards.
     /// </summary>
     [KeyspacesFact]
-    public async Task Row_of_12_points_is_one_write()
+    public Task Row_of_12_points_is_one_write() => Guarded(async () =>
     {
+        const int rowsPerTable = 100;
+        const int bytesPerPoint = 62;
+        const int timestamp = 8;
         var company = Guid.NewGuid().ToString();
         var truckKey = company + ":" + new string('t', 7);
-        var hash = new string('a', 16);
-        var points = new byte[744];
-        Random.Shared.NextBytes(points);
         company.Length.Should().Be(36);
         truckKey.Length.Should().Be(44);
+        // The design's hash: 16 hex characters.
+        static string Hash() => Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
 
-        var now = DateTimeOffset.UtcNow;
-        await Session.ExecuteAsync(new SimpleStatement(
-            $"INSERT INTO {keyspaces.Keyspace}.t_points_row (company, truck_key, bucket, ts, d, b, received_at, stored_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) USING TTL 7776000",
-            company, truckKey, Bucket, Bucket, hash, points, now, now));
-
-        var rows = await Session.ExecuteAsync(new SimpleStatement(
-            $"SELECT b FROM {keyspaces.Keyspace}.t_points_row WHERE company = ? AND truck_key = ? AND bucket = ?",
-            company, truckKey, Bucket));
-        rows.Single().GetValue<byte[]>("b").Should().Equal(points);
-
-        const int timestamp = 8;
         var partition = KeyspacesRowSize.PartitionKey(company.Length, truckKey.Length, timestamp);
-        var clustering = KeyspacesRowSize.Clustering(timestamp, hash.Length);
-        var regular = KeyspacesRowSize.Regular(points.Length, timestamp, timestamp);
+        var clustering = KeyspacesRowSize.Clustering(timestamp, Hash().Length);
+        var regular = KeyspacesRowSize.Regular(12 * bytesPerPoint, timestamp, timestamp);
         var size = partition + clustering + regular;
+        var longestHash = Enumerable.Range(1, 200)
+            .Last(n => partition + KeyspacesRowSize.Clustering(timestamp, n) + regular <= 1024);
 
-        output.WriteLine($"Partition key {partition} + clustering {clustering} + regular {regular} = {size} bytes (what a write is measured by).");
-        output.WriteLine($"Stored, with {KeyspacesRowSize.RowMetadata} bytes of row metadata: {size + KeyspacesRowSize.RowMetadata} bytes.");
-        output.WriteLine($"If TTL metadata (16 bytes a regular column) also counts toward a write: {size + 3 * KeyspacesRowSize.TtlPerColumn} bytes.");
+        Print($"Partition key {partition} + clustering {clustering} + regular {regular} = {size} bytes (what a write is measured by).");
+        Print($"Longest hash that still fits 1,024 bytes: {longestHash} characters.");
+        Print($"Stored, with {KeyspacesRowSize.RowMetadata} bytes of row metadata: {size + KeyspacesRowSize.RowMetadata} bytes.");
+        Print($"If TTL metadata (16 bytes a regular column) also counts toward a write: {size + 3 * KeyspacesRowSize.TtlPerColumn} bytes.");
+
+        foreach (var (table, points) in new[] { ("t_points_row", 12), ("t_points_row_11", 11) })
+        {
+            var insert = await Session.PrepareAsync(
+                $"INSERT INTO {keyspaces.Keyspace}.{table} (company, truck_key, bucket, ts, d, b, received_at, stored_at) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) USING TTL 7776000");
+            var blob = new byte[points * bytesPerPoint];
+            var written = 0;
+            var started = DateTimeOffset.UtcNow;
+            try
+            {
+                for (var i = 0; i < rowsPerTable; i++)
+                {
+                    Random.Shared.NextBytes(blob);
+                    var now = DateTimeOffset.UtcNow;
+                    var row = insert.Bind(company, truckKey, Bucket, Bucket.AddSeconds(i), Hash(), blob, now, now);
+                    // No retries: a row written twice would be billed twice.
+                    row.SetRetryPolicy(FallthroughRetryPolicy.Instance);
+                    await Session.ExecuteAsync(row);
+                    written++;
+                }
+            }
+            finally
+            {
+                Print($"{keyspaces.Keyspace}.{table}: {written} rows of {points} points ({blob.Length}-byte blob) written, " +
+                      $"from {started:yyyy-MM-ddTHH:mm:ss.fffZ} to {DateTimeOffset.UtcNow:yyyy-MM-ddTHH:mm:ss.fffZ} UTC.");
+            }
+
+            written.Should().Be(rowsPerTable);
+            var back = await Session.ExecuteAsync(new SimpleStatement(
+                $"SELECT b FROM {keyspaces.Keyspace}.{table} WHERE company = ? AND truck_key = ? AND bucket = ? LIMIT 1",
+                company, truckKey, Bucket));
+            back.Single().GetValue<byte[]>("b").Should().HaveCount(points * bytesPerPoint);
+        }
+
         size.Should().BeLessThanOrEqualTo(1024, "a row of 12 points must cost one write");
-    }
+    });
 
     [KeyspacesFact]
-    public async Task Range_delete_up_to_1000_rows()
+    public Task Range_delete_up_to_1000_rows() => Guarded(async () =>
     {
         await FillAsync("t_range_delete", "thousand", 1000);
         (await ReadAsync("t_range_delete", "thousand")).Should().HaveCount(1000);
@@ -338,7 +446,7 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
             left => left == 0,
             TimeSpan.FromSeconds(60) - watch.Elapsed,
             left => $"1,000 rows to be deleted ({left} left)");
-        output.WriteLine($"1,000 rows gone after {watch.Elapsed.TotalSeconds:0.0} s.");
+        Print($"1,000 rows gone after {watch.Elapsed.TotalSeconds:0.0} s.");
         watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(60));
 
         // An observation: what one more row than the documented limit does.
@@ -347,16 +455,16 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
         try
         {
             await Session.ExecuteAsync(RangeDelete("one_more", 1001));
-            output.WriteLine($"1,001 rows: ACCEPTED; {(await ReadAsync("t_range_delete", "one_more")).Count} left right after.");
+            Print($"1,001 rows: ACCEPTED; {(await ReadAsync("t_range_delete", "one_more")).Count} left right after.");
         }
         catch (InvalidQueryException e)
         {
-            output.WriteLine($"1,001 rows: REFUSED ({e.Message}); {(await ReadAsync("t_range_delete", "one_more")).Count} left.");
+            Print($"1,001 rows: REFUSED ({e.Message}); {(await ReadAsync("t_range_delete", "one_more")).Count} left.");
         }
-    }
+    });
 
     [KeyspacesFact]
-    public async Task Add_column()
+    public Task Add_column() => Guarded(async () =>
     {
         var table = $"{keyspaces.Keyspace}.t_add_column";
         await Session.ExecuteAsync(new SimpleStatement($"ALTER TABLE {table} ADD c text"));
@@ -370,15 +478,30 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
             error => error == null,
             KeyspacesCheckFixture.SchemaLimit,
             error => $"a write of the new column to be taken. Last error: {error}");
-        output.WriteLine($"Column c writable after {watch.Elapsed.TotalSeconds:0.0} s.");
+        Print($"Column c writable after {watch.Elapsed.TotalSeconds:0.0} s.");
         await keyspaces.WaitActiveAsync("t_add_column");
 
-        var rows = await Session.ExecuteAsync(new SimpleStatement($"SELECT c FROM {table} WHERE k = ? AND bucket = ?", "a", Bucket));
-        rows.Single().GetValue<string>("c").Should().Be("new");
-    }
+        var select = new SimpleStatement($"SELECT c FROM {table} WHERE k = ? AND bucket = ?", "a", Bucket);
+        await KeyspacesCheckFixture.WaitAsync(
+            async () =>
+            {
+                try
+                {
+                    var rows = await Session.ExecuteAsync(select);
+                    return rows.SingleOrDefault()?.GetValue<string>("c") ?? "no value";
+                }
+                catch (DriverException e)
+                {
+                    return keyspaces.Mask(e.Message);
+                }
+            },
+            read => read == "new",
+            KeyspacesCheckFixture.SchemaLimit,
+            read => $"column c to read back as 'new'. Last read: {read}");
+    });
 
     [KeyspacesFact]
-    public async Task Drop_and_remake_a_table()
+    public Task Drop_and_remake_a_table() => Guarded(async () =>
     {
         var prepared = await Session.PrepareAsync(InsertCql("t_drop_remake"));
         await Session.ExecuteAsync(prepared.Bind("before", Bucket, Bucket, "d", 1, Array.Empty<byte>()));
@@ -390,12 +513,12 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
             status => status == null,
             KeyspacesCheckFixture.SchemaLimit,
             status => $"the dropped table to be gone (last status: {status})");
-        output.WriteLine($"Table gone after {watch.Elapsed.TotalSeconds:0.0} s.");
+        Print($"Table gone after {watch.Elapsed.TotalSeconds:0.0} s.");
 
         watch.Restart();
         await Session.ExecuteAsync(new SimpleStatement(keyspaces.TableCql("t_drop_remake")));
         await keyspaces.WaitActiveAsync("t_drop_remake");
-        output.WriteLine($"Table ACTIVE again after {watch.Elapsed.TotalSeconds:0.0} s.");
+        Print($"Table ACTIVE again after {watch.Elapsed.TotalSeconds:0.0} s.");
 
         var tries = 0;
         await KeyspacesCheckFixture.WaitAsync(
@@ -404,20 +527,20 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
                 tries++;
                 var error = await TryExecuteAsync(prepared.Bind("after", Bucket, Bucket, "d", 2, Array.Empty<byte>()));
                 if (error != null)
-                    output.WriteLine($"Try {tries} of the insert prepared before the drop failed: {error}");
+                    Print($"Try {tries} of the insert prepared before the drop failed: {error}");
                 return error;
             },
             error => error == null,
             TimeSpan.FromMinutes(1),
             error => $"the insert prepared before the drop to work. Last error: {error}");
-        output.WriteLine($"The insert prepared before the drop worked on try {tries}.");
+        Print($"The insert prepared before the drop worked on try {tries}.");
 
         (await ReadAsync("t_drop_remake", "after")).Should().ContainSingle();
         (await ReadAsync("t_drop_remake", "before")).Should().BeEmpty();
-    }
+    });
 
     [KeyspacesFact]
-    public async Task Read_right_after_write()
+    public Task Read_right_after_write() => Guarded(async () =>
     {
         var insert = await Session.PrepareAsync(InsertCql("t_read_after_write"));
         var select = await Session.PrepareAsync(SelectCql("t_read_after_write"));
@@ -432,10 +555,10 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
         }
 
         missed.Should().BeEmpty("a LocalQuorum read right after a write must find it ({0} of 200 did not)", missed.Count);
-    }
+    });
 
     [KeyspacesFact]
-    public async Task Time_per_call()
+    public Task Time_per_call() => Guarded(async () =>
     {
         const int warmUp = 10;
         const int calls = 200;
@@ -459,7 +582,7 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
             times.Sort();
             var median = (times[calls / 2 - 1] + times[calls / 2]) / 2;
             var p95 = times[(int)Math.Ceiling(calls * 0.95) - 1];
-            output.WriteLine($"{name}: median {median:0.0} ms, 95th percentile {p95:0.0} ms ({calls} calls).");
+            Print($"{name}: median {median:0.0} ms, 95th percentile {p95:0.0} ms ({calls} calls).");
         }
 
         await Measure("Single write", i => Session.ExecuteAsync(One("single", i)));
@@ -475,7 +598,7 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
             var rows = await Session.ExecuteAsync(select.Bind("single", Bucket));
             rows.First();
         });
-    }
+    });
 
     private string InsertCql(string table)
         => $"INSERT INTO {keyspaces.Keyspace}.{table} (k, bucket, ts, d, v, b) VALUES (?, ?, ?, ?, ?, ?)";
@@ -503,12 +626,37 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
         return batch;
     }
 
-    /// <summary>Writes rows 0 to <paramref name="count"/>-1, a few batches at a time so as not to be throttled.</summary>
+    /// <summary>
+    /// Writes rows 0 to <paramref name="count"/>-1, one batch of 30 at a time so that the partition is not
+    /// throttled. A batch that times out or is turned away is written again (the same rows) until a deadline.
+    /// </summary>
     private async Task FillAsync(string table, string k, int count)
     {
-        foreach (var group in Enumerable.Range(0, count).Chunk(30).Chunk(4))
-            await Task.WhenAll(group.Select(rows => Session.ExecuteAsync(Batch(table, k, rows[0], rows.Length))));
+        foreach (var rows in Enumerable.Range(0, count).Chunk(30))
+        {
+            var watch = Stopwatch.StartNew();
+            while (true)
+            {
+                try
+                {
+                    await Session.ExecuteAsync(Batch(table, k, rows[0], rows.Length));
+                    break;
+                }
+                catch (Exception e) when (IsThrottled(e) && watch.Elapsed < TimeSpan.FromMinutes(1))
+                {
+                    Print($"Batch from row {rows[0]} of {table} written again after: {e.Message}");
+                    await Task.Delay(TimeSpan.FromSeconds(1));
+                }
+            }
+        }
     }
+
+    private static bool IsThrottled(Exception e) => e switch
+    {
+        WriteTimeoutException or WriteFailureException or OverloadedException or OperationTimedOutException => true,
+        NoHostAvailableException none => none.Errors.Count > 0 && none.Errors.Values.All(IsThrottled),
+        _ => false
+    };
 
     private SimpleStatement RangeDelete(string k, int rows)
     {
@@ -529,7 +677,22 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
         }
         catch (DriverException e)
         {
-            return e.Message;
+            return keyspaces.Mask(e.Message);
+        }
+    }
+
+    private void Print(string message) => output.WriteLine(keyspaces.Mask(message));
+
+    /// <summary>Runs a check so that whatever it throws reaches the console masked.</summary>
+    private async Task Guarded(Func<Task> check)
+    {
+        try
+        {
+            await check();
+        }
+        catch (Exception e)
+        {
+            throw keyspaces.Masked("The check failed", e);
         }
     }
 }
