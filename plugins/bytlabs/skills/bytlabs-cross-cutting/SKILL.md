@@ -113,8 +113,8 @@ during a transient outage.
 
 Data sources registered through `AddDataAccess` (5.4.0+) add their own checks — `ef:{name}`,
 `mongo:{name}`, `cassandra:{name}` — tagged `ready`, so they appear on `/readyz` and never on
-`/healthz`. They probe every configured tenant and need no `Tenant` header. Do not add a second
-database check to liveness.
+`/healthz`. EF and MongoDB check every configured tenant; Cassandra queries the cluster only. None needs a
+`Tenant` header. Do not add a second database check to liveness.
 
 ### What you get for free
 

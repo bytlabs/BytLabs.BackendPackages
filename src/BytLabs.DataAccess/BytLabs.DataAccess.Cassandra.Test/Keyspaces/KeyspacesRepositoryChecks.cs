@@ -315,7 +315,7 @@ public sealed class KeyspacesRepositoryChecks(KeyspacesRepositoryFixture keyspac
         output.WriteLine($"Keyspace {keyspace}");
 
         var table = Table<GrowingReading>("t_unlisted");
-        try
+        await KeyspacesSchema.WithCleanupAsync(async () =>
         {
             await keyspaces.EnsureSchemaAsync(config, tenant, table);
             var repository = keyspaces.Repository(table, config, tenant);
@@ -331,11 +331,7 @@ public sealed class KeyspacesRepositoryChecks(KeyspacesRepositoryFixture keyspac
                 $"SELECT reading FROM {keyspace}.t_unlisted WHERE device_id = ? AND channel = ? AND bucket = ?",
                 key.DeviceId, key.Channel, TimeBucketMath.Floor(at, TimeBucket.Day)));
             rows.Single().GetValue<double>("reading").Should().Be(1.5);
-        }
-        finally
-        {
-            await keyspaces.DropKeyspaceAsync(keyspace);
-        }
+        }, () => keyspaces.DropKeyspaceAsync(keyspace));
     });
 
     [KeyspacesFact]

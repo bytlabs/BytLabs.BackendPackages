@@ -88,7 +88,7 @@ Full, example-driven docs for each package live in the **[Library Reference](doc
 | `BytLabs.DataAccess` | Provider-agnostic unit-of-work, command transactions, domain-event dispatch, multiple-data-sources builder | [→](docs/libraries/BytLabs.DataAccess.md) |
 | `BytLabs.DataAccess.MongoDB` | MongoDB repository, per-tenant database, BSON setup, dynamic-data queries, health checks | [→](docs/libraries/BytLabs.DataAccess.MongoDB.md) |
 | `BytLabs.DataAccess.EntityFramework` | EF Core repository, per-tenant DbContext, unit of work, health check | [→](docs/libraries/BytLabs.DataAccess.EntityFramework.md) |
-| `BytLabs.DataAccess.Cassandra` | Cassandra / Amazon Keyspaces time-series repository, keyspace per tenant | [→](docs/libraries/BytLabs.DataAccess.Cassandra.md) |
+| `BytLabs.DataAccess.Cassandra` | Cassandra / Amazon Keyspaces time-series repository, keyspace per tenant, expiry per row, range deletes | [→](docs/libraries/BytLabs.DataAccess.Cassandra.md) |
 
 ### API / hosting
 | Package | Description | Docs |

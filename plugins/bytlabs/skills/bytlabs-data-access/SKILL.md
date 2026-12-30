@@ -102,7 +102,8 @@ services.AddDataAccess(configuration)                       // binds DataSources
   provider** — move both to the builder.
 - Health checks `ef:{name}`, `mongo:{name}`, `cassandra:{name}` are tagged `ready` (served on
   `/readyz`), never liveness, and need no `Tenant` header (EF and Mongo probe every configured tenant,
-  Cassandra queries the cluster).
+  Cassandra queries the cluster). A Cassandra outage makes `/readyz` unhealthy on every instance: do not
+  route all traffic by it if the service must work without Cassandra.
 
 ## Time series on Cassandra / Amazon Keyspaces
 
@@ -148,18 +149,24 @@ Task DeleteRangeAsync(TSeriesKey key, DateTimeOffset from, DateTimeOffset to, Ca
 - **Deleting:** `[from, to)`, no undo, not atomic (calling again is safe). Done in pieces of
   `MaxRowsPerDelete` (1,000; Keyspaces refuses more per range delete). Keyspaces deletes in the
   background, so rows can still be read for a moment; more than 1,000 rows in one millisecond cannot be
-  deleted there.
+  deleted there. Every bucket in the window is read, also empty ones: keep the window close to the data.
 - Timestamps are stored UTC, millisecond precision.
 - **Paging:** keep calling with `page.ContinuationToken` while it is non-null — a page can be
   **empty** and still have more. Tokens are opaque and tied to their query; a bad one or one
   replayed with the other order throws `ArgumentException` (map it to a 400).
-- `LatestAsync` looks back at most `MaxLookback` (30 days by default).
+- `LatestAsync` looks back at most `MaxLookback` (30 days by default) and leaves out points dated after now.
 - Config `DataSources:{name}`: `ContactPoints`, `Port`, `LocalDatacenter`, `KeyspacePrefix`,
   `Tenants[]`, `Flavor` (`Cassandra` | `Keyspaces`), `Auth`, `Tls`, `Consistency`, `MaxBatchSize` (30),
   `MaxConcurrentWrites` (32), `MaxRowsPerDelete` (1000).
-- **Time limits:** `ConnectTimeout` 2 s (per server), `RequestTimeout` 5 s (**per request**, not per
-  page or batch; the `CancellationToken` limits the whole call), `ReconnectDelay` 10 s. The source
-  starts connecting at host start without blocking or failing it.
+- **Time limits:** `ConnectTimeout` 2 s (per server), `ReconnectDelay` 10 s, `RequestTimeout` 5 s **per
+  request**: each batch sent, each partition read, each delete statement, not each `AppendBatchAsync`,
+  `QueryRangeAsync` or `DeleteRangeAsync` call. The `CancellationToken` limits the whole call. The source
+  starts connecting at host start without blocking or failing it, except with `Schema.CreateIfMissing`:
+  then the start waits for the schema and can fail.
+- **Exceptions:** `DataSourceUnavailableException` (an `InfrastructureException`) when the server cannot be
+  reached or no connection is there in time; `TimeoutException` when a connected request runs out of time.
+- **A cancelled or timed-out append or delete may still take effect later.** Do not treat it as "not
+  stored"; send the same one again.
 - **Schema settings:** `Schema.CreateIfMissing` (listed tenants at host start, dev/test only),
   `Schema.CreateOnFirstUse` (`false`; **never in production**, any tenant key would make a keyspace),
   `Schema.ReplicationFactor` 1, `Schema.ConnectionWait` 30 s, `Schema.ActivePollTimeout` 2 min.
@@ -169,11 +176,12 @@ Task DeleteRangeAsync(TSeriesKey key, DateTimeOffset from, DateTimeOffset to, Ca
 - **Schema manager** (`ICassandraSchemaManager`): `GenerateCql(tenantId)` (creates only, no `ALTER`),
   `EnsureTenantSchemaAsync(tenantId, ct)`, `EnsureAllTenantsAsync(ct)`, `ClearTenantAsync(tenantId, ct)`.
   Ensure adds new value columns, never changes a type, and throws on a removed or added key column.
-- **`ClearTenantAsync` has no undo.** Cassandra truncates (`auto_snapshot` keeps a copy on disk);
+- **`ClearTenantAsync` has no undo.** Pass known ids only: with `AllowUnlistedTenants` a mistyped id makes a
+  new, empty keyspace. Cassandra truncates (`auto_snapshot` keeps a copy on disk);
   Keyspaces drops and recreates each table, losing hand-set table settings and columns the type no
   longer has. A table that conflicts with its type cannot be cleared. After a failure wait a moment,
   then call it again.
-- **Amazon Keyspaces:** `Flavor: Keyspaces`, port `9142`, `LocalDatacenter` = region, TLS on,
+- **Amazon Keyspaces:** `Flavor: Keyspaces`, port `9142`, `LocalDatacenter` = region, TLS on (no CA file),
   `Consistency: LocalQuorum`, `Auth.Mode: UsernamePassword` with service-specific credentials.
   `AwsSigV4` is **not** supported (throws). Default quotas 256 keyspaces and **256 tables** per region;
   each tenant spends one keyspace and one table per series.

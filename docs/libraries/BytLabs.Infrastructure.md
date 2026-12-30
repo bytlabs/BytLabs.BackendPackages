@@ -1,6 +1,6 @@
 # BytLabs.Infrastructure
 
-A minimal/placeholder package. It currently provides only a shared exception type for the
+A minimal/placeholder package. It currently provides only the shared exception types of the
 infrastructure layer; it has no registration or runtime behavior yet.
 
 ## Install
@@ -14,6 +14,7 @@ infrastructure layer; it has no registration or runtime behavior yet.
 | Type | Purpose |
 |------|---------|
 | `Exceptions.InfrastructureException` | Exception for failures in the infrastructure layer |
+| `Exceptions.DataSourceUnavailableException` | An `InfrastructureException` for a data source that cannot be reached: trying again later can succeed. Thrown by [BytLabs.DataAccess.Cassandra](BytLabs.DataAccess.Cassandra.md) |
 
 ## Usage
 

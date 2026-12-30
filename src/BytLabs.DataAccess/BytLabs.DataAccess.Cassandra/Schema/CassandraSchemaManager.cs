@@ -43,7 +43,8 @@ public interface ICassandraSchemaManager
     /// and tables not registered on this source, are left alone.
     /// </summary>
     /// <remarks>
-    /// Creates the schema first where it is missing, as <see cref="EnsureTenantSchemaAsync"/> does. Apache Cassandra
+    /// Creates the schema first where it is missing, as <see cref="EnsureTenantSchemaAsync"/> does. Pass only ids you
+    /// know: with <c>AllowUnlistedTenants</c> a mistyped id makes a new, empty keyspace. Apache Cassandra
     /// truncates each table. Amazon Keyspaces has no truncate: each table is dropped and created again as this
     /// source defines it, so settings changed by hand on it (capacity mode, point-in-time recovery, tags) and columns
     /// the point type no longer has are lost, and reads and writes of the tenant fail until it is back. Stop the

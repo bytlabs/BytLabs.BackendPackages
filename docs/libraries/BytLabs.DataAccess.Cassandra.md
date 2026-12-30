@@ -65,7 +65,8 @@ await positions.DeleteRangeAsync(new(vehicleId), from, to, ct);
 | `AllowUnlistedTenants` | `false` | Also take tenants that are not listed (see [Unlisted tenants](#unlisted-tenants)). Needs a `KeyspacePrefix` of 1 to 24 characters |
 | `Auth.Mode` | `None` | `None` \| `UsernamePassword` \| `AwsSigV4` (not available, see below) |
 | `Auth.Username` / `Auth.Password` | — | Keyspaces: service-specific credentials |
-| `Tls.Enabled`, `Tls.CaCertificatePath` | `false` | Required for Keyspaces (Amazon root CA / `sf-class2-root.crt`) |
+| `Tls.Enabled` | `false` | Required for Keyspaces |
+| `Tls.CaCertificatePath` | `null` | `null` uses the operating system's trust store, which is right for Keyspaces. Set it to a CA file (PEM or DER) when the server's certificate comes from a CA of your own: that CA is then trusted too |
 | `Consistency` | `LocalQuorum` | Any DataStax `ConsistencyLevel` name; Keyspaces requires `LocalQuorum` for writes |
 | `ConnectTimeout` | `00:00:02` | How long to try one server when connecting. A host name can stand for several servers |
 | `RequestTimeout` | `00:00:05` | The most one request may take (see [Time limits and connecting](#time-limits-and-connecting)) |
@@ -93,8 +94,19 @@ one connect. After a failed connect, calls fail at once for `ReconnectDelay`.
 `RequestTimeout` holds **per request**, not per call: one append, one batch of `AppendBatchAsync`, one
 partition read of `QueryRangeAsync` or `LatestAsync`, one statement of `DeleteRangeAsync`. It covers
 connecting, preparing, the request and new tries while the server is busy. A call that sends many
-requests can take much longer; its `CancellationToken` limits the whole call. A request that runs out
-of time throws `TimeoutException`; a server that cannot be reached throws `InfrastructureException`.
+requests can take much longer; its `CancellationToken` limits the whole call.
+
+Besides mistakes in the call or the setup, every repository call can throw:
+
+| Exception | When |
+|---|---|
+| `DataSourceUnavailableException` (an `InfrastructureException`) | The server cannot be reached, or there was no connection in time |
+| `TimeoutException` | Connected, but the request ran out of time. When the server was too busy, its own error is the inner exception |
+
+**A write that was given up can still be stored.** When an append or a delete is cancelled or runs out
+of time, the server may already have the request, and may carry it out a moment later. So do not read
+such an error as "not stored": append the same points again (that is safe), or delete the same window
+again.
 
 ## Keyspace per tenant
 
@@ -165,7 +177,9 @@ reaches a request would make a keyspace. A tenant's schema is made once per proc
 `DROP KEYSPACE` its calls fail until a restart or `EnsureTenantSchemaAsync`.
 
 **Emptying a tenant.** `ClearTenantAsync` deletes every row of every table registered on the source,
-for one tenant. **There is no undo.** It creates missing schema first.
+for one tenant. **There is no undo.** It creates missing schema first. With `AllowUnlistedTenants`
+every id is taken, so **a mistyped id makes a new, empty keyspace** and clears nothing: pass only ids
+you know.
 
 - Apache Cassandra truncates. With `auto_snapshot` on (Cassandra's default) the node keeps a snapshot
   of the removed data on disk until you clear it.
@@ -195,9 +209,10 @@ WITH CLUSTERING ORDER BY (ts DESC)
 - `bucket` is the timestamp floored to the UTC hour / day / month (`.Bucket(...)`); it bounds partition size.
 - Timestamps are stored in **UTC with millisecond precision**: sub-millisecond ticks are dropped and
   the offset is normalised, so re-appending is idempotent and reads return the truncated UTC value.
-- **Same series, same millisecond is last-write-wins.** When every reading in a millisecond must be
-  kept, declare `.Discriminator(p => p.Sequence)`: it becomes a second clustering column. It must be
-  deterministic per reading, or retries would duplicate.
+- **Same series, same millisecond is last-write-wins**; inside one `AppendBatchAsync` call the last point
+  of the collection wins, whole. When every reading in a millisecond must be kept, declare
+  `.Discriminator(p => p.Sequence)`: it becomes a second clustering column. It must be deterministic per
+  reading, or retries would duplicate.
 - `AppendBatchAsync` groups points by partition and sends unlogged batches of at most `MaxBatchSize`
   per partition, at most `MaxConcurrentWrites` at a time.
 
@@ -237,8 +252,9 @@ Task DeleteRangeAsync(TSeriesKey key, DateTimeOffset from, DateTimeOffset to, Ca
 Deletes the series' rows in `[from, to)`; `from` must be before `to`. They cannot be brought back.
 
 - It goes bucket by bucket, oldest first, reading times and then deleting in pieces of about
-  `MaxRowsPerDelete` rows, because Keyspaces refuses a range delete of more than **1,000 rows**. A
-  bucket without rows costs one read.
+  `MaxRowsPerDelete` rows, because Keyspaces refuses a range delete of more than **1,000 rows**.
+- **Every bucket in the window is read, also the empty ones.** Keep the window close to the data: a year
+  of hourly buckets is 8,760 reads, one after the other.
 - It is not atomic: after a failure or cancellation some rows are already gone. Calling it again with
   the same window is safe.
 - **Keyspaces deletes in the background**: deleted rows can still be read for a moment, and rows written
@@ -262,17 +278,19 @@ token **while `HasMore` is true**; stop when it is `false`. The token is opaque 
 query that produced it; a malformed or tampered token, or one replayed with the other `Order`, throws `ArgumentException`.
 
 `LatestAsync(key, count, since)` searches back at most `MaxLookback` (default 30 days), or only to
-`since` when that is later, and returns fewer than `count` rather than scanning further.
+`since` when that is later, and returns fewer than `count` rather than scanning further. Points dated
+after now, as from a device whose clock runs ahead, are not returned; `QueryRangeAsync` returns them.
 
 ## Amazon Keyspaces
 
-- `Flavor: Keyspaces`, `Port: 9142`, `LocalDatacenter: <region>`, `Tls.Enabled: true` with the Amazon
-  root CA, `Consistency: LocalQuorum`.
+- `Flavor: Keyspaces`, `Port: 9142`, `LocalDatacenter: <region>`, `Tls.Enabled: true`,
+  `Consistency: LocalQuorum`.
 - Authentication: **service-specific credentials** (`Auth.Mode: UsernamePassword`). `AwsSigV4` is not
   available — there is no maintained SigV4 authentication plugin for the DataStax C# driver — and
   throws `NotSupportedException` at registration.
 - Keyspace and table DDL is asynchronous on Keyspaces; the schema manager polls
-  `system_schema_mcs` until `ACTIVE`, and sends schema statements one at a time.
+  `system_schema_mcs` until `ACTIVE`, and sends schema statements one at a time. A look at the status that
+  gets no answer is tried again, until `Schema.ActivePollTimeout`.
 - Quotas: by default 256 keyspaces and **256 tables per Region** (adjustable). Keyspace-per-tenant uses
   tenants × series-tables of them: with 2 series per tenant, 256 tables hold 128 tenants.
 
@@ -292,7 +310,13 @@ Measured on 2026-12-30 from a machine far from `us-east-1`. Figures, not guarant
 
 ## Health check
 
-`cassandra:{name}` runs `SELECT now() FROM system.local` (tags `ready`, `db`, `cassandra`): a readiness check on `/readyz`, so a Cassandra outage takes the instance out of rotation rather than getting it restarted by a liveness probe.
+`cassandra:{name}` runs `SELECT now() FROM system.local` (tags `ready`, `db`, `cassandra`): a readiness check on `/readyz`,
+never a liveness one, so an outage does not restart the instance. A failure names the kinds of error, not
+their messages, which can hold the user name and the AWS account.
+
+**A Cassandra outage makes the ready check unhealthy**, on every instance at once. If the service must go
+on working without Cassandra, do not route all its traffic by `/readyz` as it is: give the load balancer an
+endpoint of your own that leaves out the checks tagged `cassandra`.
 
 ## Related packages
 - [BytLabs.DataAccess](BytLabs.DataAccess.md) — the multiple-data-sources builder and composite unit of work.

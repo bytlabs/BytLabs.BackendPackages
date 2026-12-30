@@ -22,4 +22,27 @@ public class KeyspacesRedactionTests
         KeyspacesRedaction.Mask("account 123456789012, 1,001 rows, 7776000 s", null, "")
             .Should().Be("account <account>, 1,001 rows, 7776000 s");
     }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task A_failed_cleanup_does_not_hide_the_error_of_the_check(bool checkFails, bool cleanupFails)
+    {
+        var cleaned = false;
+
+        var error = await Record.ExceptionAsync(() => KeyspacesSchema.WithCleanupAsync(
+            () => checkFails ? Task.FromException(new InvalidOperationException("wrong rows")) : Task.CompletedTask,
+            () =>
+            {
+                cleaned = true;
+                return cleanupFails ? Task.FromException(new InvalidOperationException("keyspace not dropped")) : Task.CompletedTask;
+            }));
+
+        cleaned.Should().BeTrue();
+        var told = error == null ? string.Empty : KeyspacesRedaction.Describe(error);
+        told.Contains("wrong rows").Should().Be(checkFails);
+        told.Contains("keyspace not dropped").Should().Be(cleanupFails);
+    }
 }

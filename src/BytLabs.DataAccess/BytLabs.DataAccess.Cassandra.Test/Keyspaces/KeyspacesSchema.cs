@@ -46,6 +46,34 @@ public static class KeyspacesSchema
             KeyspacesCheckFixture.SchemaLimit, _ => $"keyspace {keyspace} to be gone (check it by hand)");
     }
 
+    /// <summary>
+    /// Runs a check and then its cleanup, whatever the check did. When both fail, the error says so for both: the
+    /// check's own error is the cause, and the cleanup's is in the message. Not masked.
+    /// </summary>
+    public static async Task WithCleanupAsync(Func<Task> check, Func<Task> cleanup)
+    {
+        try
+        {
+            await check();
+        }
+        catch (Exception failure)
+        {
+            try
+            {
+                await cleanup();
+            }
+            catch (Exception left)
+            {
+                throw new InvalidOperationException(
+                    $"The check failed (see the cause), and so did its cleanup (check it by hand): {KeyspacesRedaction.Describe(left)}", failure);
+            }
+
+            throw;
+        }
+
+        await cleanup();
+    }
+
     private static bool IsTooManyAtOnce(DriverException e)
         => e is InvalidQueryException && e.Message.Contains("Too many concurrent requests", StringComparison.OrdinalIgnoreCase);
 }

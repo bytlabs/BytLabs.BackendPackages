@@ -27,12 +27,21 @@ public interface ITimeSeriesRepository<TPoint, TSeriesKey>
     /// <summary>
     /// Appends one point. Re-appending the same point (same series and timestamp) is an upsert.
     /// </summary>
+    /// <remarks>
+    /// An append that was cancelled or ran out of time can still be stored a little later: the store may already
+    /// have the request. Append the point again to be sure that it is there.
+    /// </remarks>
     Task AppendAsync(TPoint point, CancellationToken ct);
 
     /// <summary>
     /// Appends several points, possibly spanning several series. Idempotent like
     /// <see cref="AppendAsync(TPoint,CancellationToken)"/>. The batch is not atomic: on failure some points may already be stored.
     /// </summary>
+    /// <remarks>
+    /// Of several points of the collection that are the same row (same series and timestamp), the last one is stored.
+    /// A batch that was cancelled or ran out of time can still be stored a little later, in whole or in part: the
+    /// store may already have the requests. Append it again to be sure that every point is there.
+    /// </remarks>
     Task AppendBatchAsync(IReadOnlyCollection<TPoint> points, CancellationToken ct);
 
     /// <summary>
@@ -68,9 +77,10 @@ public interface ITimeSeriesRepository<TPoint, TSeriesKey>
     /// Deletes the points of a series in the half-open window <c>[from, to)</c>. They cannot be brought back.
     /// </summary>
     /// <remarks>
-    /// The delete is not atomic: on failure or cancellation some points may already be gone. Calling again with
-    /// the same window is safe. A store may apply it in the background, so that a read right after still returns
-    /// some of the points, and points written into the window while it runs may or may not be deleted.
+    /// The delete is not atomic: on failure or cancellation some points may already be gone, and a delete that was
+    /// cancelled or ran out of time can still remove more a little later. Calling again with the same window is safe.
+    /// A store may apply it in the background, so that a read right after still returns some of the points, and
+    /// points written into the window while it runs may or may not be deleted.
     /// </remarks>
     /// <exception cref="ArgumentException"><paramref name="from"/> is not before <paramref name="to"/>.</exception>
     Task DeleteRangeAsync(TSeriesKey key, DateTimeOffset from, DateTimeOffset to, CancellationToken ct);
@@ -81,7 +91,7 @@ public interface ITimeSeriesRepository<TPoint, TSeriesKey>
     /// <remarks>
     /// Searches back at most the series' configured maximum look-back, or only to
     /// <paramref name="since"/> when that is later; returns fewer than <paramref name="count"/>
-    /// rather than scanning further.
+    /// rather than scanning further. Points dated after now are not returned.
     /// </remarks>
     Task<IReadOnlyList<TPoint>> LatestAsync(TSeriesKey key, int count, DateTimeOffset? since, CancellationToken ct);
 }

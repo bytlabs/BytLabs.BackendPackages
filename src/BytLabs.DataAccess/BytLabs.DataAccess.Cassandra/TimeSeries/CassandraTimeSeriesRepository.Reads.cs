@@ -33,7 +33,8 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
     /// <inheritdoc />
     /// <remarks>
     /// Can read every partition of <c>MaxLookback</c>, so <c>RequestTimeout</c> holds for each of them and not
-    /// for the call; use <paramref name="ct"/> to limit the whole call.
+    /// for the call; use <paramref name="ct"/> to limit the whole call. Points dated after now, as from a device
+    /// whose clock runs ahead, are not returned; <see cref="QueryRangeAsync"/> returns them.
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="count"/> is outside 1..5000.</exception>
     public async Task<IReadOnlyList<TPoint>> LatestAsync(TKey key, int count, DateTimeOffset? since, CancellationToken ct)
