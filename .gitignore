@@ -366,3 +366,6 @@ _site/
 api/
 # Superpowers working docs (specs/plans) - local only
 docs/superpowers/
+
+# Real Amazon Keyspaces log-in for the package checks: never commit
+keyspaces.local.json
