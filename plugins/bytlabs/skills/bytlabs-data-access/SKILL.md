@@ -11,7 +11,7 @@ description: Use when persisting data in a BytLabs service - registering reposit
 |---|---|---|---|
 | Holds | Aggregates (default) | Aggregates (alternative) | **Time series only** — never aggregates |
 | Abstraction | `IRepository<,>` | `IRepository<,>` + `IQueryable<T>` | `ITimeSeriesRepository<TPoint, TSeriesKey>` |
-| Tenancy | Database per tenant, `"{DatabaseName}-{tenantId}"` | Explicit `Tenants` of `{ TenantId, ConnectionString }` | Keyspace per tenant, `{KeyspacePrefix}_{tenantId}`, `Tenants` allow-list |
+| Tenancy | Database per tenant, `"{DatabaseName}-{tenantId}"` | Explicit `Tenants` of `{ TenantId, ConnectionString }` | Keyspace per tenant, `{KeyspacePrefix}_{tenantId}`; listed `Tenants` only, unless `AllowUnlistedTenants` |
 | You supply | Connection string + database name | Your own `DbContext` **and** a provider delegate | Contact points, datacenter, keyspace prefix |
 | Transactional | Only with `UseTransactions` (replica set) | Always | Never |
 | Dynamic data | Sorting only (see below) | Sorting only | — |
@@ -101,7 +101,8 @@ services.AddDataAccess(configuration)                       // binds DataSources
   `EntityFrameworkDefault`). Do not mix a legacy entry point with a builder source **of the same
   provider** — move both to the builder.
 - Health checks `ef:{name}`, `mongo:{name}`, `cassandra:{name}` are tagged `ready` (served on
-  `/readyz`), never liveness, and probe every configured tenant.
+  `/readyz`), never liveness, and need no `Tenant` header (EF and Mongo probe every configured tenant,
+  Cassandra queries the cluster).
 
 ## Time series on Cassandra / Amazon Keyspaces
 
@@ -124,21 +125,60 @@ var page = await positions.QueryRangeAsync(new(vehicleId),
 var latest = await positions.LatestAsync(new(vehicleId), 1, since: null, ct);
 ```
 
+`ITimeSeriesRepository<TPoint, TSeriesKey>` in full:
+
+```csharp
+Task AppendAsync(TPoint point, CancellationToken ct);
+Task AppendAsync(TPoint point, DateTimeOffset? expiresAt, CancellationToken ct);
+Task AppendBatchAsync(IReadOnlyCollection<TPoint> points, CancellationToken ct);
+Task AppendBatchAsync(IReadOnlyCollection<TPoint> points, Func<TPoint, DateTimeOffset?> expiresAt, CancellationToken ct);
+Task<TimeSeriesPage<TPoint>> QueryRangeAsync(TSeriesKey key, TimeSeriesQuery query, CancellationToken ct);
+Task<IReadOnlyList<TPoint>> LatestAsync(TSeriesKey key, int count, DateTimeOffset? since, CancellationToken ct);
+Task DeleteRangeAsync(TSeriesKey key, DateTimeOffset from, DateTimeOffset to, CancellationToken ct);
+```
+
 - Table: `PRIMARY KEY ((series key columns, bucket), ts)`, newest first. `.Bucket(Hour|Day|Month)`
   bounds partition size; `.Ttl(...)` sets retention; `.Discriminator(p => p.Seq)` keeps several
   readings in the same millisecond (otherwise last write wins); `.Column(p => p.X, "name")` renames.
+  `byte[]` works for value columns only.
+- **Expiry per row:** `null` = the series' `.Ttl(...)`, if any; now or past = not written (a stored copy
+  stays). Capped at 20 years; a default `cassandra:5` refuses an expiry past 2038-01-19.
+- `.LeaveNullsUnset()` skips `null` values (no tombstone). **Unsafe** where a different reading can
+  overwrite a row (same key, millisecond, discriminator): the old value stays.
+- **Deleting:** `[from, to)`, no undo, not atomic (calling again is safe). Done in pieces of
+  `MaxRowsPerDelete` (1,000; Keyspaces refuses more per range delete). Keyspaces deletes in the
+  background, so rows can still be read for a moment; more than 1,000 rows in one millisecond cannot be
+  deleted there.
 - Timestamps are stored UTC, millisecond precision.
 - **Paging:** keep calling with `page.ContinuationToken` while it is non-null — a page can be
   **empty** and still have more. Tokens are opaque and tied to their query; a bad one or one
   replayed with the other order throws `ArgumentException` (map it to a 400).
 - `LatestAsync` looks back at most `MaxLookback` (30 days by default).
 - Config `DataSources:{name}`: `ContactPoints`, `Port`, `LocalDatacenter`, `KeyspacePrefix`,
-  `Tenants[]`, `Schema.CreateIfMissing` (dev/test only), `Flavor` (`Cassandra` | `Keyspaces`),
-  `Auth`, `Tls`, `Consistency`.
+  `Tenants[]`, `Flavor` (`Cassandra` | `Keyspaces`), `Auth`, `Tls`, `Consistency`, `MaxBatchSize` (30),
+  `MaxConcurrentWrites` (32), `MaxRowsPerDelete` (1000).
+- **Time limits:** `ConnectTimeout` 2 s (per server), `RequestTimeout` 5 s (**per request**, not per
+  page or batch; the `CancellationToken` limits the whole call), `ReconnectDelay` 10 s. The source
+  starts connecting at host start without blocking or failing it.
+- **Schema settings:** `Schema.CreateIfMissing` (listed tenants at host start, dev/test only),
+  `Schema.CreateOnFirstUse` (`false`; **never in production**, any tenant key would make a keyspace),
+  `Schema.ReplicationFactor` 1, `Schema.ConnectionWait` 30 s, `Schema.ActivePollTimeout` 2 min.
+- **`AllowUnlistedTenants`** (`false`): needs a `KeyspacePrefix` of 1 to 24 characters; the keyspace is
+  `CassandraKeyspaceNaming.ForUnlisted(prefix, tenantId)`. Listing a tenant that already has data needs
+  `Keyspace` set to that name. On a shared cluster no prefix may start with another's followed by `_`.
+- **Schema manager** (`ICassandraSchemaManager`): `GenerateCql(tenantId)` (creates only, no `ALTER`),
+  `EnsureTenantSchemaAsync(tenantId, ct)`, `EnsureAllTenantsAsync(ct)`, `ClearTenantAsync(tenantId, ct)`.
+  Ensure adds new value columns, never changes a type, and throws on a removed or added key column.
+- **`ClearTenantAsync` has no undo.** Cassandra truncates (`auto_snapshot` keeps a copy on disk);
+  Keyspaces drops and recreates each table, losing hand-set table settings and columns the type no
+  longer has. A table that conflicts with its type cannot be cleared. After a failure wait a moment,
+  then call it again.
 - **Amazon Keyspaces:** `Flavor: Keyspaces`, port `9142`, `LocalDatacenter` = region, TLS on,
   `Consistency: LocalQuorum`, `Auth.Mode: UsernamePassword` with service-specific credentials.
-  `AwsSigV4` is **not** supported (throws). Default quota 256 keyspaces per region — keyspace per
-  tenant spends one per tenant.
+  `AwsSigV4` is **not** supported (throws). Default quotas 256 keyspaces and **256 tables** per region;
+  each tenant spends one keyspace and one table per series.
+- **TTL on Keyspaces** works only on a table with TTL switched on. The package does that for tables it
+  creates; a table made without it keeps it off and TTL writes are refused.
 - `UseTransactions` must stay `false` on a Cassandra source (`AddCassandra` throws otherwise).
 
 ## Spelling — these are the real identifiers

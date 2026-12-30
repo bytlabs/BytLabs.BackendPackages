@@ -36,7 +36,7 @@ domain patterns, and common security practices** — onboarding and maintenance 
 - ⚡ **CQRS** — commands/queries on MediatR with automatic FluentValidation and logging pipelines.
 - 🗄️ **MongoDB / EF Core data access** — generic repository, unit-of-work, transactions, and a dynamic-data query engine.
 - 🔀 **Multiple data sources** — one fluent `AddDataAccess` builder puts each repository on its own named store (e.g. orders on Postgres, telemetry on Cassandra), with one transactional source per command.
-- 📈 **Time series on Cassandra / Amazon Keyspaces** — `ITimeSeriesRepository` with keyspace per tenant, bucketed partitions, TTL retention, idempotent batch appends and paged range reads.
+- 📈 **Time series on Cassandra / Amazon Keyspaces** — `ITimeSeriesRepository` with keyspace per tenant, bucketed partitions, TTL retention and per-row expiry, idempotent batch appends, paged range reads and range deletes.
 - 🏢 **Multitenancy** — request-scoped tenant resolution with transparent **database-per-tenant** isolation.
 - 🚀 **GraphQL API** — HotChocolate with BytLabs defaults: mutation conventions, typed errors, authorization, projections/filtering/sorting.
 - 📊 **Observability** — Serilog + OpenTelemetry (logs, metrics, traces) and liveness/readiness/startup health checks.

@@ -46,6 +46,10 @@ await positions.AppendBatchAsync(batch, ct);
 var page = await positions.QueryRangeAsync(new(vehicleId),
     new TimeSeriesQuery(from, to, PageSize: 500, ContinuationToken: token), ct);
 var latest = await positions.LatestAsync(new(vehicleId), 1, since: null, ct);
+
+// A row with its own expiry, and a delete of [from, to)
+await positions.AppendAsync(position, expiresAt: position.Timestamp.AddDays(30), ct);
+await positions.DeleteRangeAsync(new(vehicleId), from, to, ct);
 ```
 
 ## Configuration (`DataSources:{name}`)
@@ -57,19 +61,40 @@ var latest = await positions.LatestAsync(new(vehicleId), 1, since: null, ct);
 | `LocalDatacenter` | `datacenter1` | Keyspaces: the region name, e.g. `eu-west-1` |
 | `Flavor` | `Cassandra` | `Cassandra` \| `Keyspaces` (replication DDL, ACTIVE polling) |
 | `KeyspacePrefix` | `""` | Keyspace per tenant: `{KeyspacePrefix}_{tenantId}` normalised |
-| `Tenants[]` | — | Allow-list: `{ TenantId, Keyspace? }`. Other tenants are rejected |
+| `Tenants[]` | — | `{ TenantId, Keyspace? }`. The only tenants the source takes, unless `AllowUnlistedTenants` is set |
+| `AllowUnlistedTenants` | `false` | Also take tenants that are not listed (see [Unlisted tenants](#unlisted-tenants)). Needs a `KeyspacePrefix` of 1 to 24 characters |
 | `Auth.Mode` | `None` | `None` \| `UsernamePassword` \| `AwsSigV4` (not available, see below) |
 | `Auth.Username` / `Auth.Password` | — | Keyspaces: service-specific credentials |
 | `Tls.Enabled`, `Tls.CaCertificatePath` | `false` | Required for Keyspaces (Amazon root CA / `sf-class2-root.crt`) |
 | `Consistency` | `LocalQuorum` | Any DataStax `ConsistencyLevel` name; Keyspaces requires `LocalQuorum` for writes |
-| `Schema.CreateIfMissing` | `false` | Create every tenant's keyspace + tables at host start (dev/test only) |
+| `ConnectTimeout` | `00:00:02` | How long to try one server when connecting. A host name can stand for several servers |
+| `RequestTimeout` | `00:00:05` | The most one request may take (see [Time limits and connecting](#time-limits-and-connecting)) |
+| `ReconnectDelay` | `00:00:10` | How long calls fail at once after a failed connect; also the longest pause between the driver's reconnect attempts |
+| `Schema.CreateIfMissing` | `false` | Create every listed tenant's keyspace + tables at host start (dev/test only) |
+| `Schema.CreateOnFirstUse` | `false` | Create a tenant's keyspace + tables the first time a repository is used for it. Dev/test only, **never in production** |
 | `Schema.ReplicationFactor` | `1` | SimpleStrategy RF for keyspaces created on Apache Cassandra |
-| `Schema.ActivePollTimeout` | `00:02:00` | How long to wait for Keyspaces DDL to become `ACTIVE` |
+| `Schema.ConnectionWait` | `00:00:30` | How long schema work waits for the connection, in place of `RequestTimeout` |
+| `Schema.ActivePollTimeout` | `00:02:00` | How long schema work waits for a statement to be answered, for a busy Keyspaces to take it, and for the change to be ready: each on its own |
 | `MaxBatchSize` | `30` | Statements per unlogged batch (the Keyspaces limit) |
 | `MaxConcurrentWrites` | `32` | Batches in flight during `AppendBatchAsync` |
+| `MaxRowsPerDelete` | `1000` | Rows one delete statement of `DeleteRangeAsync` takes, at least 1. Keyspaces refuses more than 1,000 |
 
 `UseTransactions` must stay `false`; `AddCassandra` throws otherwise. Use
 `AddCassandra(name, "SomeOtherSection")` or `AddCassandra(name, configObject)` to bind elsewhere.
+The time limits must be more than zero and at most 24 days.
+
+## Time limits and connecting
+
+The source starts connecting when the host starts. The start does not wait for it and does not fail
+with it: a warning is logged and a later call tries again. (`Schema.CreateIfMissing` is different: it
+makes the schema during the start, so the start waits and can fail.) Calls made at the same time share
+one connect. After a failed connect, calls fail at once for `ReconnectDelay`.
+
+`RequestTimeout` holds **per request**, not per call: one append, one batch of `AppendBatchAsync`, one
+partition read of `QueryRangeAsync` or `LatestAsync`, one statement of `DeleteRangeAsync`. It covers
+connecting, preparing, the request and new tries while the server is busy. A call that sends many
+requests can take much longer; its `CancellationToken` limits the whole call. A request that runs out
+of time throws `TimeoutException`; a server that cannot be reached throws `InfrastructureException`.
 
 ## Keyspace per tenant
 
@@ -91,9 +116,69 @@ explicitly then (an explicit name must already be valid; it is not rewritten).
 | `telematics` | `3pl--north` | `telematics_3pl_north` |
 | *(empty)* | `3pl` | `t_3pl` |
 
-Onboarding: `ICassandraSchemaManager.EnsureTenantSchemaAsync(tenantId)` creates the keyspace and every
-registered table. In production prefer `GenerateCql(tenantId)` and apply the DDL out of band.
-Offboarding is `DROP KEYSPACE <keyspace>`; there is no API for it.
+The table above is for listed tenants.
+
+### Unlisted tenants
+
+With `AllowUnlistedTenants: true` a tenant that is not in `Tenants[]` is taken too. Its keyspace is
+`CassandraKeyspaceNaming.ForUnlisted(prefix, tenantId)`: as above, but no id is refused for being long
+or unusual, and `_` plus 16 hex digits of the id's SHA-256 are added whenever the name alone would not
+say which id it came from (cleaning changed the id, letter case included; the name is over 48
+characters; and a few rarer cases). Under prefix `telematics`, `a_b` is `telematics_a_b` and `a-b` is
+`telematics_a_b_` followed by the digits. A blank id is refused, and so is an id whose keyspace belongs
+to a listed tenant.
+
+- `KeyspacePrefix` must have **1 to 24 characters** after cleaning, checked at registration. Without
+  one, an id such as `system_auth` would name a system keyspace.
+- On a shared cluster, no source's prefix may start with another's followed by `_`: `app` with id
+  `logs_acme` names the same keyspace as `app_logs` with id `acme`.
+- **To list a tenant that already has data** as an unlisted one, give it that keyspace:
+  `Keyspace = CassandraKeyspaceNaming.ForUnlisted(prefix, id)`. Without it the tenant moves to another,
+  empty keyspace.
+- `Schema.CreateIfMissing` and `EnsureAllTenantsAsync` make nothing for unlisted tenants. Onboard each
+  one (below).
+
+## Schema and tenant lifecycle
+
+`ICassandraSchemaManager` is registered keyed by source name (and un-keyed while there is one
+Cassandra source):
+
+```csharp
+string GenerateCql(string tenantId);
+Task EnsureTenantSchemaAsync(string tenantId, CancellationToken ct);
+Task EnsureAllTenantsAsync(CancellationToken ct);
+Task ClearTenantAsync(string tenantId, CancellationToken ct);
+```
+
+**Onboarding.** `EnsureTenantSchemaAsync` creates the keyspace and every registered table, and returns
+when they are ready. In production you can apply `GenerateCql(tenantId)` out of band instead.
+`GenerateCql` only creates: it gives **no `ALTER TABLE`**.
+
+**Changed point types.** `EnsureTenantSchemaAsync` adds the value columns an existing table does not
+have yet. Types are **never changed**: a column of another type than the property throws, and so does a
+table whose primary key has a column more or less than the type's (a key column you removed, too). The
+table is left as it is. A value column the type no longer has is left alone.
+
+**`Schema.CreateOnFirstUse`** makes a tenant's schema on its first repository call, unlisted tenants
+included. It is for development and tests only. **Never use it in production**: any tenant key that
+reaches a request would make a keyspace. A tenant's schema is made once per process, so after a
+`DROP KEYSPACE` its calls fail until a restart or `EnsureTenantSchemaAsync`.
+
+**Emptying a tenant.** `ClearTenantAsync` deletes every row of every table registered on the source,
+for one tenant. **There is no undo.** It creates missing schema first.
+
+- Apache Cassandra truncates. With `auto_snapshot` on (Cassandra's default) the node keeps a snapshot
+  of the removed data on disk until you clear it.
+- Amazon Keyspaces has no truncate, so each table is dropped and created again as the source defines
+  it. **Settings changed by hand on the table (capacity mode, point-in-time recovery, tags) and
+  columns the point type no longer has are lost**, and the tenant's reads and writes fail meanwhile.
+- A table that conflicts with its point type (above) cannot be cleared; nothing is deleted.
+- Stop the tenant's writes first: a row written while it runs may or may not survive.
+- The token is honoured between tables only. After a failure or cancellation some tables may be empty,
+  and after a failure one may be missing. Wait a moment (a drop may still be under way), then call it
+  again, or call `EnsureTenantSchemaAsync`.
+
+**Offboarding** is `DROP KEYSPACE <keyspace>`; there is no API for it.
 
 ## Physical model
 
@@ -105,16 +190,61 @@ WITH CLUSTERING ORDER BY (ts DESC)
 - Series key columns are the public properties of `TSeriesKey` (snake_case); value columns are the
   other public properties of the point (`.Column(p => p.X, "name")` renames one). Supported types:
   `Guid`, `string`, `int`, `long`, `double`, `float`, `decimal`, `bool`, `DateTimeOffset`, `DateTime`,
-  enums (stored as text) and their nullable forms. Anything else fails at registration.
+  enums (stored as text) and their nullable forms; `byte[]` (`blob`) for **value columns only**, not for
+  the series key or the discriminator. Anything else fails at registration.
 - `bucket` is the timestamp floored to the UTC hour / day / month (`.Bucket(...)`); it bounds partition size.
 - Timestamps are stored in **UTC with millisecond precision**: sub-millisecond ticks are dropped and
   the offset is normalised, so re-appending is idempotent and reads return the truncated UTC value.
 - **Same series, same millisecond is last-write-wins.** When every reading in a millisecond must be
   kept, declare `.Discriminator(p => p.Sequence)`: it becomes a second clustering column. It must be
   deterministic per reading, or retries would duplicate.
-- `.Ttl(...)` writes a TTL with every insert (retention).
 - `AppendBatchAsync` groups points by partition and sends unlogged batches of at most `MaxBatchSize`
   per partition, at most `MaxConcurrentWrites` at a time.
+
+## Retention and expiry
+
+`.Ttl(...)` writes a TTL with every insert (the series' retention). A row can have its own expiry:
+
+```csharp
+Task AppendAsync(TPoint point, DateTimeOffset? expiresAt, CancellationToken ct);
+Task AppendBatchAsync(IReadOnlyCollection<TPoint> points, Func<TPoint, DateTimeOffset?> expiresAt, CancellationToken ct);
+```
+
+- `null` means no expiry of its own: the series' `.Ttl(...)` applies; without one the row has no TTL.
+- An expiry that is now or past: the row is **not written**, and a stored copy of it is left as it is.
+- The time left is counted in whole seconds, rounded up, and capped at 20 years (630,720,000 s).
+- Cassandra can also refuse a write that would expire later than it can store: a default `cassandra:5`
+  refuses one past **2038-01-19**. The write fails; in a batch other rows may already be stored.
+
+**On Keyspaces a table takes a TTL only when TTL is switched on for it.** The package switches it on
+for tables it creates (also in `GenerateCql`). A table made without the property **keeps it off**, and
+a write with a TTL is refused (`TTL is not yet supported`). `EnsureTenantSchemaAsync` does not switch
+it on; do that by hand.
+
+## Null values
+
+A `null` value is written as `null`: it replaces the stored value and leaves a tombstone.
+`.LeaveNullsUnset()` does not write the column at all, so no tombstone is made and a stored value stays.
+**Never use it where a row can be overwritten by a different reading** (same key, millisecond and
+discriminator): a field the new reading leaves `null` keeps the old reading's value.
+
+## Deleting
+
+```csharp
+Task DeleteRangeAsync(TSeriesKey key, DateTimeOffset from, DateTimeOffset to, CancellationToken ct);
+```
+
+Deletes the series' rows in `[from, to)`; `from` must be before `to`. They cannot be brought back.
+
+- It goes bucket by bucket, oldest first, reading times and then deleting in pieces of about
+  `MaxRowsPerDelete` rows, because Keyspaces refuses a range delete of more than **1,000 rows**. A
+  bucket without rows costs one read.
+- It is not atomic: after a failure or cancellation some rows are already gone. Calling it again with
+  the same window is safe.
+- **Keyspaces deletes in the background**: deleted rows can still be read for a moment, and rows written
+  into the window while it runs may or may not be deleted.
+- With a discriminator, **more than 1,000 rows in one millisecond** cannot be deleted on Keyspaces: the
+  call throws, with the earlier rows of the window already gone.
 
 ## Consistency model
 
@@ -142,9 +272,23 @@ query that produced it; a malformed or tampered token, or one replayed with the 
   available — there is no maintained SigV4 authentication plugin for the DataStax C# driver — and
   throws `NotSupportedException` at registration.
 - Keyspace and table DDL is asynchronous on Keyspaces; the schema manager polls
-  `system_schema_mcs` until `ACTIVE`.
-- Quotas: by default 256 keyspaces and 256 tables per Region (adjustable). Keyspace-per-tenant uses
-  tenants × series-tables of them.
+  `system_schema_mcs` until `ACTIVE`, and sends schema statements one at a time.
+- Quotas: by default 256 keyspaces and **256 tables per Region** (adjustable). Keyspace-per-tenant uses
+  tenants × series-tables of them: with 2 series per tenant, 256 tables hold 128 tenants.
+
+### What real Keyspaces does
+
+Measured on 2026-12-30 from a machine far from `us-east-1`. Figures, not guarantees.
+
+- A new table took **19 to 50 s** to be ready.
+- The first connection took **6.3 s**, longer than the default `RequestTimeout`.
+- A range delete of 1,000 rows took effect in **3.6 s**.
+- Clearing one table (`ClearTenantAsync`) took about **50 s**.
+- A write is billed by the KB, **TTL data included**: a row of about 1,055 bytes with its TTL data was
+  billed as two writes, one of 993 bytes as one.
+- A read bills what it scans, so a `LIMIT` without a page size bills the whole partition. The package's
+  reads of a series set a page size.
+- Schema changes sent at once are refused.
 
 ## Health check
 

@@ -114,10 +114,14 @@ services.AddDataAccess(configuration)                  // binds DataSources:{nam
   un-keyed stop resolving. Move both to the builder instead.
 - Health checks: builder sources get `ef:{name}`, `mongo:{name}`, `cassandra:{name}`, tagged
   `ready` (served on `/readyz` by BytLabs.Observability), not `health` (`/healthz`, liveness): a
-  database outage takes the instance out of rotation instead of getting it restarted. They check
-  every configured tenant, so they need no `Tenant` header. The legacy
+  database outage takes the instance out of rotation instead of getting it restarted. They need no
+  `Tenant` header: EF and MongoDB check every configured tenant, Cassandra queries the cluster. The legacy
   `AddEntityFrameworkDatabase` keeps its check named after the DbContext type, and the legacy
   `AddMongoDatabase` still adds no check, exactly as before.
+
+A Cassandra source has its own settings for time limits, tenants that are not listed in
+configuration, per-row expiry, range deletes and emptying a tenant: see
+[BytLabs.DataAccess.Cassandra](BytLabs.DataAccess.Cassandra.md).
 
 ## Related packages
 - [BytLabs.DataAccess.MongoDB](BytLabs.DataAccess.MongoDB.md) — the MongoDB provider that consumes this.

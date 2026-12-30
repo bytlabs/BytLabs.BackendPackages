@@ -88,7 +88,7 @@ Directory names in the cache are these, lowercased.
 | `BytLabs.DataAccess` | `DatabaseConfiguration`, `AddDatabase<TConfig>`, `UnitOfWorkFactory`, transaction and domain-event decorators, `AddDataAccess`, `IDataAccessBuilder`, `CompositeUnitOfWork` |
 | `BytLabs.DataAccess.MongoDB` | `AddMongoDatabase`, `AddMongoRepository<,>`, `AddMongo(name)`, `MongoDatabaseConfiguration`, dynamic-data filter extensions |
 | `BytLabs.DataAccess.EntityFramework` | `AddEntityFrameworkDatabase<TDbContext>`, `AddEfRepository<,>`, `AddEntityFramework<TDbContext>(name, …)`, `EfDatabaseConfiguration` |
-| `BytLabs.DataAccess.Cassandra` | `AddCassandra(name)`, `WithTimeSeries<,>`, `TimeSeriesOptionsBuilder`, `TimeBucket`, `CassandraDatabaseConfiguration`, `ICassandraSchemaManager` |
+| `BytLabs.DataAccess.Cassandra` | `AddCassandra(name)`, `WithTimeSeries<,>`, `TimeSeriesOptionsBuilder` (`LeaveNullsUnset`), `TimeBucket`, `CassandraDatabaseConfiguration`, `ICassandraSchemaManager` (`EnsureTenantSchemaAsync`, `ClearTenantAsync`, `GenerateCql`), `CassandraKeyspaceNaming` |
 | `BytLabs.Api` | `ApiServiceBuilder`, `ApiBuilderSteps`, `GetConfiguration<T>()`, tenant and user-context resolvers |
 | `BytLabs.Api.Graphql` | `AddGraphQLService`, `AddCommandType<T>`, `AddDtoType<T>`, `DtoType<T>`, typed error results |
 | `BytLabs.Multitenancy` | `TenantId`, `ITenantIdProvider`, `ITenantIdResolver`, `MultitenancyBuilder`, `AddMultitenancy` |
