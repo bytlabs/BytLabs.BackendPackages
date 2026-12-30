@@ -89,9 +89,10 @@ public class CassandraDatabaseConfiguration : DatabaseConfiguration
     public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(2);
 
     /// <summary>
-    /// The most time one call may take: one append, one batch of <c>AppendBatchAsync</c>, one page of
-    /// <c>QueryRangeAsync</c>. It covers the wait for a connection, preparing, the request and new tries when the
-    /// server is busy. <c>LatestAsync</c> has it per partition read. Schema statements use
+    /// The most time one request may take: one append, one batch of <c>AppendBatchAsync</c>, one partition read of
+    /// <c>QueryRangeAsync</c> or <c>LatestAsync</c>. It covers the wait for a connection, preparing, the request
+    /// and new tries when the server is busy. A call that sends many requests can take longer: its cancellation
+    /// token limits the whole call. Schema statements use
     /// <see cref="CassandraSchemaConfiguration.ActivePollTimeout"/> instead. Default 5 s.
     /// </summary>
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(5);

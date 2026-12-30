@@ -36,7 +36,7 @@ public sealed class PreparedStatementCache
         var session = await _sessions.GetSessionAsync(deadline, ct);
 
         // Removed here and not by whoever saw it fail: every caller of then can have stopped waiting.
-        if (_cache.TryGetValue(cql, out var failed) && failed.Value.IsFaulted)
+        if (_cache.TryGetValue(cql, out var failed) && failed.Value is { IsCompleted: true, IsCompletedSuccessfully: false })
             _cache.TryRemove(new KeyValuePair<string, Lazy<Task<PreparedStatement>>>(cql, failed));
 
         var entry = _cache.GetOrAdd(cql, text => new Lazy<Task<PreparedStatement>>(() => PrepareAsync(session, text)));

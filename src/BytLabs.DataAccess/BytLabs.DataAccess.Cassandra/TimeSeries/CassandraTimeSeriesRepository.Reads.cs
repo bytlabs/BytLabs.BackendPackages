@@ -12,7 +12,8 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
     /// Walks the series' buckets in query order (newest→oldest for <see cref="TimeSeriesOrder.NewestFirst"/>),
     /// reading at most <c>MaxBucketsPerPage</c> partitions per call. When that limit is reached before
     /// the page is full, the page is returned as is — possibly empty — with a continuation token.
-    /// <c>RequestTimeout</c> holds for the page, all its partitions together.
+    /// <c>RequestTimeout</c> holds for each partition read, not for the page; use <paramref name="ct"/> to
+    /// limit the whole call.
     /// </remarks>
     /// <exception cref="ArgumentException">The window is empty or the continuation token is malformed.</exception>
     /// <exception cref="ArgumentOutOfRangeException">The page size is outside 1..5000.</exception>
@@ -25,7 +26,7 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
             ? null
             : ContinuationToken.Decode(query.ContinuationToken, query.Order == TimeSeriesOrder.NewestFirst);
 
-        var (items, next) = await ReadAsync(key, query.From, query.To, query.Order, query.PageSize, token, _options.MaxBucketsPerPage, _sessions.StartRequest(), ct);
+        var (items, next) = await ReadAsync(key, query.From, query.To, query.Order, query.PageSize, token, _options.MaxBucketsPerPage, ct);
         return new TimeSeriesPage<TPoint>(items, next?.Encode());
     }
 
@@ -53,7 +54,7 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
         ContinuationToken? token = null;
         do
         {
-            var (items, next) = await ReadAsync(key, from, to, TimeSeriesOrder.NewestFirst, count - result.Count, token, int.MaxValue, null, ct);
+            var (items, next) = await ReadAsync(key, from, to, TimeSeriesOrder.NewestFirst, count - result.Count, token, int.MaxValue, ct);
             result.AddRange(items);
             token = next;
         } while (token != null && result.Count < count);
@@ -61,18 +62,9 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
         return result;
     }
 
-    /// <param name="key">The series.</param>
-    /// <param name="from">Start of the window, inclusive.</param>
-    /// <param name="to">End of the window, exclusive.</param>
-    /// <param name="order">The order to read in.</param>
-    /// <param name="pageSize">The most points to return.</param>
-    /// <param name="token">Where to go on from.</param>
-    /// <param name="maxBuckets">The most partitions to read.</param>
-    /// <param name="page">The deadline of all reads together; <c>null</c> gives each read its own.</param>
-    /// <param name="ct">Ends the wait.</param>
     private async Task<(List<TPoint> Items, ContinuationToken? Next)> ReadAsync(
         TKey key, DateTimeOffset from, DateTimeOffset to, TimeSeriesOrder order, int pageSize,
-        ContinuationToken? token, int maxBuckets, Deadline? page, CancellationToken ct)
+        ContinuationToken? token, int maxBuckets, CancellationToken ct)
     {
         var newestFirst = order == TimeSeriesOrder.NewestFirst;
         from = TimeSeriesTableMap<TPoint, TKey>.NormalizeInclusiveLowerBound(from);
@@ -84,7 +76,8 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
         var cursor = token?.BucketStart ?? (newestFirst ? lastBucket : firstBucket);
         var paging = token?.PagingBytes;
 
-        var deadline = page ?? _sessions.StartRequest();
+        // The first read's also covers connecting and preparing.
+        var deadline = _sessions.StartRequest();
         var select = await _statements.GetAsync(SelectCql(_keyspaces.ResolveCurrent(), newestFirst), deadline, ct);
         var keyValues = _map.KeyValues(key);
         var fromValue = from;
@@ -121,7 +114,7 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
 
             paging = null;
             scanned++;
-            deadline = page ?? _sessions.StartRequest();
+            deadline = _sessions.StartRequest();
             // At the edges of DateTimeOffset there is no further bucket: the walk is over.
             if (!TimeBucketMath.TryStep(cursor, _options.Bucket, newestFirst ? -1 : 1, out cursor))
                 return (items, null);
@@ -130,9 +123,10 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
         return (items, InRange(cursor) ? new ContinuationToken(cursor, null, newestFirst) : null);
     }
 
-    // Not every QueryValidationException: the driver counts the errors of a busy or failing server among them.
+    // Not every QueryValidationException: the driver counts the errors of a busy or failing server and of
+    // missing rights among them. cassandra:5 answers a paging state it cannot read with a protocol error.
     internal static bool IsRefusedPagingState(Exception ex)
-        => ex is QueryValidationException and not (QueryExecutionException or OverloadedException or IsBootstrappingException);
+        => ex is ProtocolErrorException or InvalidQueryException;
 
     private string SelectCql(string keyspace, bool newestFirst)
     {

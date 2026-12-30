@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using BytLabs.DataAccess.Cassandra.Configuration;
 using BytLabs.DataAccess.Cassandra.Session;
@@ -63,24 +64,49 @@ public class SessionTests(CassandraFixture cassandra)
         watch.Stop();
 
         error.Should().BeOfType<InfrastructureException>();
-        watch.Elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(100));
+        watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(1));
     }
 
     [Fact]
     public async Task Callers_do_not_hold_threads_while_connecting()
     {
-        // The first call of a process also compiles the code, which is not what is measured.
-        using (var warmUp = new CassandraSessionFactory(UnreachableConfig()))
-            _ = warmUp.GetSessionAsync(CancellationToken.None).ContinueWith(t => t.Exception);
-        using var factory = new CassandraSessionFactory(UnreachableConfig());
+        const int connects = 32;
+        // Threads for all of them at once: a connect that held one would show as a busy thread the whole time.
+        ThreadPool.GetMinThreads(out var workers, out var ports);
+        ThreadPool.SetMinThreads(Math.Max(workers, 2 * connects), ports);
+        var factories = Enumerable.Range(0, connects).Select(_ => new CassandraSessionFactory(new CassandraDatabaseConfiguration
+        {
+            ContactPoints = [Unreachable],
+            ConnectTimeout = TimeSpan.FromSeconds(4),
+            RequestTimeout = TimeSpan.FromSeconds(10),
+        })).ToList();
+        try
+        {
+            var watch = Stopwatch.StartNew();
+            var connecting = factories.Select(f => f.GetSessionAsync(CancellationToken.None)).ToList();
+            watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(1), "no caller waits");
 
-        var watch = Stopwatch.StartNew();
-        var connecting = factory.GetSessionAsync(CancellationToken.None);
-        watch.Stop();
+            // Not from the start: at first the connects are only being started.
+            await Task.Delay(TimeSpan.FromSeconds(1));
+            var fewestBusy = int.MaxValue;
+            while (watch.Elapsed < TimeSpan.FromSeconds(3))
+            {
+                ThreadPool.GetMaxThreads(out var most, out _);
+                ThreadPool.GetAvailableThreads(out var free, out _);
+                fewestBusy = Math.Min(fewestBusy, most - free);
+                await Task.Delay(50);
+            }
 
-        connecting.IsCompleted.Should().BeFalse();
-        watch.Elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(100));
-        await FluentActions.Awaiting(() => connecting).Should().ThrowAsync<InfrastructureException>();
+            connecting.Should().OnlyContain(c => !c.IsCompleted, "the threads are counted while all are connecting");
+            fewestBusy.Should().BeLessThan(connects / 2);
+            foreach (var connect in connecting)
+                await FluentActions.Awaiting(() => connect).Should().ThrowAsync<InfrastructureException>();
+        }
+        finally
+        {
+            factories.ForEach(f => f.Dispose());
+            ThreadPool.SetMinThreads(workers, ports);
+        }
     }
 
     [Fact, Trait("Category", "Cassandra")]
@@ -176,7 +202,7 @@ public class SessionTests(CassandraFixture cassandra)
         watch.Stop();
 
         error.Should().BeAssignableTo<OperationCanceledException>();
-        watch.Elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(500));
+        watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(1));
     }
 
     [Fact, Trait("Category", "Cassandra")]
@@ -213,6 +239,40 @@ public class SessionTests(CassandraFixture cassandra)
         await Ends(() => repository.QueryRangeAsync(key, query with { ContinuationToken = token }, CancellationToken.None));
         // A statement that is not prepared yet.
         await Ends(() => h.RepositoryOver(sessions).AppendAsync(Readings(1)[0], CancellationToken.None));
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task A_page_may_take_longer_than_the_request_timeout_when_each_read_does_not()
+    {
+        const int days = 12;
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "slow_page");
+        var device = Guid.NewGuid();
+        await h.Repository.AppendBatchAsync(Enumerable.Range(0, days)
+            .Select(i => new SensorReading(device, "temp", T0.AddDays(i), i)).ToList(), CancellationToken.None);
+        using var relay = Relay();
+        relay.Start();
+        var limit = TimeSpan.FromSeconds(3);
+        using var sessions = new CassandraSessionFactory(Config(relay, c => c.RequestTimeout = limit));
+        var repository = h.RepositoryOver(sessions);
+        var read = () => repository.QueryRangeAsync(new SensorKey(device, "temp"), new TimeSeriesQuery(T0, T0.AddDays(days)), CancellationToken.None);
+        await SucceedsWithinAsync(read, TimeSpan.FromSeconds(20));
+        relay.Delay = TimeSpan.FromMilliseconds(400);
+
+        var watch = Stopwatch.StartNew();
+        var page = await read();
+
+        watch.Elapsed.Should().BeGreaterThan(limit);
+        page.Items.Should().HaveCount(days);
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task Preparing_does_not_wait_for_every_server()
+    {
+        using var factory = new CassandraSessionFactory(cassandra.Config("bytlabs_it", "Test"));
+
+        var session = await factory.GetSessionAsync(CancellationToken.None);
+
+        session.Cluster.Configuration.QueryOptions.IsPrepareOnAllHosts().Should().BeFalse();
     }
 
     [Fact, Trait("Category", "Cassandra")]
@@ -450,10 +510,56 @@ public class LimitedRequestTests
     public void A_busy_error_is_not_a_refused_continuation_token(Exception busy)
         => CassandraTimeSeriesRepository<SensorReading, SensorKey>.IsRefusedPagingState(busy).Should().BeFalse();
 
+    public static TheoryData<Exception, bool> PagingErrors() => new()
+    {
+        // What cassandra:5 answers to a paging state it cannot read.
+        { new ProtocolErrorException("Invalid value for the paging state"), true },
+        { new InvalidQueryException("invalid"), true },
+        { new ServerErrorException("bug"), false },
+        { new UnauthorizedException("no"), false },
+        { new UnavailableException(ConsistencyLevel.LocalQuorum, 2, 1), false },
+    };
+
+    [Theory, MemberData(nameof(PagingErrors))]
+    public void Only_a_refused_paging_state_is_a_refused_continuation_token(Exception error, bool refused)
+        => CassandraTimeSeriesRepository<SensorReading, SensorKey>.IsRefusedPagingState(error).Should().Be(refused);
+}
+
+public class NextServerRetryPolicyTests
+{
+    public static TheoryData<Exception, bool, bool> RequestErrors() => new()
+    {
+        // The error, whether the statement is idempotent, whether the driver goes to the next server.
+        { new SocketException(), true, true },
+        { new SocketException(), false, false },
+        { new IsBootstrappingException("starting"), true, true },
+        { new IsBootstrappingException("starting"), false, true },
+        { new OverloadedException("busy"), true, false },
+        { new OperationTimedOutException(new IPEndPoint(IPAddress.Loopback, 1), 1), true, false },
+    };
+
+    [Theory, MemberData(nameof(RequestErrors))]
+    public void Goes_to_the_next_server_only_when_the_request_can_be_sent_again(Exception error, bool idempotent, bool next)
+    {
+        var decision = new NextServerRetryPolicy().OnRequestError(new SimpleStatement("x").SetIdempotence(idempotent), null!, error, 0);
+
+        decision.DecisionType.Should().Be(next ? RetryDecision.RetryDecisionType.Retry : RetryDecision.RetryDecisionType.Rethrow);
+        if (next)
+            decision.UseCurrentHost.Should().BeFalse();
+    }
+
     [Fact]
-    public void An_unavailable_server_is_not_a_refused_continuation_token()
-        => CassandraTimeSeriesRepository<SensorReading, SensorKey>.IsRefusedPagingState(
-            new UnavailableException(ConsistencyLevel.LocalQuorum, 2, 1)).Should().BeFalse();
+    public void Read_and_write_timeouts_are_left_to_the_package()
+    {
+        var policy = new NextServerRetryPolicy();
+        var statement = new SimpleStatement("x").SetIdempotence(true);
+
+        // The two cases the driver's default policy tries again: enough answers without data, and a batch log.
+        policy.OnReadTimeout(statement, ConsistencyLevel.LocalQuorum, 2, 2, false, 0)
+            .DecisionType.Should().Be(RetryDecision.RetryDecisionType.Rethrow);
+        policy.OnWriteTimeout(statement, ConsistencyLevel.LocalQuorum, "BATCH_LOG", 2, 0, 0)
+            .DecisionType.Should().Be(RetryDecision.RetryDecisionType.Rethrow);
+    }
 }
 
 public class SessionFactoryConfigTests

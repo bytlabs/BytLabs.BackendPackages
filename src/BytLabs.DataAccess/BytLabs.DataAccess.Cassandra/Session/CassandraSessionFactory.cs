@@ -105,7 +105,9 @@ public sealed class CassandraSessionFactory : IDisposable
         {
             return await LimitedRequest.RunAsync(left =>
             {
-                // The driver gives the request up when the caller does.
+                // The driver gives the request up when the caller does. Not if it moves to the next server (see
+                // NextServerRetryPolicy): the timeout starts anew there, so that work can outlive the deadline.
+                // The caller is not held by it.
                 var millis = Millis(left);
                 statement.SetReadTimeoutMillis(own > 0 ? Math.Min(own, millis) : millis);
                 return session.ExecuteAsync(statement);
@@ -189,7 +191,11 @@ public sealed class CassandraSessionFactory : IDisposable
             .AddContactPoints(_config.ContactPoints.ToArray())
             .WithPort(_config.Port)
             .WithLoadBalancingPolicy(new TokenAwarePolicy(new DCAwareRoundRobinPolicy(_config.LocalDatacenter)))
-            .WithQueryOptions(new QueryOptions().SetConsistencyLevel(Consistency))
+            .WithQueryOptions(new QueryOptions()
+                .SetConsistencyLevel(Consistency)
+                // Else a prepare waits for every connected server, and one that is stuck makes all of them fail.
+                // The driver prepares on a server that does not know the statement when it first gets there.
+                .SetPrepareOnAllHosts(false))
             // Host names are looked up while connecting, not in Build(), which would hold a thread for it.
             .WithUnresolvedContactPoints(true)
             .WithSocketOptions(new SocketOptions()

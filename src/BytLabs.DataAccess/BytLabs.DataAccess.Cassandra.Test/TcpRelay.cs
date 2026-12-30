@@ -30,6 +30,9 @@ public sealed class TcpRelay(string targetHost, int targetPort) : IDisposable
     /// <summary>Keeps every connection open, and throws away what is sent.</summary>
     public void GoSilent() => _silent = true;
 
+    /// <summary>How long every answer of the server is held back.</summary>
+    public TimeSpan Delay { get; set; }
+
     /// <summary>Closes the port and drops every connection.</summary>
     public void Stop()
     {
@@ -62,7 +65,7 @@ public sealed class TcpRelay(string targetHost, int targetPort) : IDisposable
         {
             await server.ConnectAsync(targetHost, targetPort);
             // Either side closing ends both.
-            await Task.WhenAny(CopyAsync(client, server), CopyAsync(server, client));
+            await Task.WhenAny(CopyAsync(client, server, () => TimeSpan.Zero), CopyAsync(server, client, () => Delay));
         }
         catch (Exception e) when (e is IOException or SocketException or ObjectDisposedException or InvalidOperationException)
         {
@@ -75,7 +78,7 @@ public sealed class TcpRelay(string targetHost, int targetPort) : IDisposable
         }
     }
 
-    private async Task CopyAsync(TcpClient from, TcpClient to)
+    private async Task CopyAsync(TcpClient from, TcpClient to, Func<TimeSpan> delay)
     {
         try
         {
@@ -83,6 +86,7 @@ public sealed class TcpRelay(string targetHost, int targetPort) : IDisposable
             int read;
             while ((read = await from.GetStream().ReadAsync(buffer)) > 0)
             {
+                await Task.Delay(delay());
                 if (!_silent)
                     await to.GetStream().WriteAsync(buffer.AsMemory(0, read));
             }
