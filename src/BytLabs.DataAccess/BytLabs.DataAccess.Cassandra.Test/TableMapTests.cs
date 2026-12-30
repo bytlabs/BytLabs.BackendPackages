@@ -47,6 +47,29 @@ public class TableMapTests
             .Should().Throw<InfrastructureException>().WithMessage("*Samples*");
 
     [Fact]
+    public void Byte_array_maps_to_blob()
+        => new TimeSeriesTableMap<PackedReading, SensorKey>(new TimeSeriesOptionsBuilder<PackedReading, SensorKey>().Table("packed").Build())
+            .CreateTableCql("ks").Should().Contain("payload blob").And.Contain("extra blob");
+
+    [Fact]
+    public void Byte_array_in_key_type_throws_naming_property()
+        => FluentActions.Invoking(() => new TimeSeriesTableMap<BytesKeyReading, BytesKey>(
+                new TimeSeriesOptionsBuilder<BytesKeyReading, BytesKey>().Table("bad").Build()))
+            .Should().Throw<InfrastructureException>().WithMessage("*'BytesKey.Hash'*");
+
+    [Fact]
+    public void Byte_array_as_the_key_throws()
+        => FluentActions.Invoking(() => new TimeSeriesTableMap<ScalarBytesKeyReading, byte[]>(
+                new TimeSeriesOptionsBuilder<ScalarBytesKeyReading, byte[]>().Table("bad").Build()))
+            .Should().Throw<InfrastructureException>().WithMessage("*'Byte[]'*");
+
+    [Fact]
+    public void Byte_array_as_discriminator_throws_naming_property()
+        => FluentActions.Invoking(() => new TimeSeriesTableMap<PackedReading, SensorKey>(
+                new TimeSeriesOptionsBuilder<PackedReading, SensorKey>().Table("bad").Discriminator(p => p.Payload).Build()))
+            .Should().Throw<InfrastructureException>().WithMessage("*'PackedReading.Payload'*");
+
+    [Fact]
     public void Invalid_table_name_throws()
         => FluentActions.Invoking(() => new TimeSeriesOptionsBuilder<SensorReading, SensorKey>().Table("Sensor-Readings").Build())
             .Should().Throw<InfrastructureException>();

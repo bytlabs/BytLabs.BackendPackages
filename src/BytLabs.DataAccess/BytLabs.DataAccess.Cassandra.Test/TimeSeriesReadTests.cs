@@ -1,4 +1,7 @@
 using BytLabs.Application.DataAccess.TimeSeries;
+using BytLabs.DataAccess.Cassandra.Schema;
+using BytLabs.DataAccess.Cassandra.Session;
+using BytLabs.DataAccess.Cassandra.Tenancy;
 using BytLabs.DataAccess.Cassandra.Test.Model;
 using BytLabs.DataAccess.Cassandra.TimeSeries;
 using FluentAssertions;
@@ -45,6 +48,35 @@ public class TimeSeriesReadTests(CassandraFixture cassandra)
         items.Should().HaveCount(8);
         items[0].Should().Be(points[7]);
         items[0].SeriesKey.Should().Be(new SensorKey(device, "temp"));
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task Byte_array_round_trips()
+    {
+        var config = cassandra.Config("bytlabs_ts", "Test");
+        var options = new TimeSeriesOptionsBuilder<PackedReading, SensorKey>().Table("r_packed").Build();
+        var map = new TimeSeriesTableMap<PackedReading, SensorKey>(options);
+        using var sessions = new CassandraSessionFactory(config);
+        await new CassandraSchemaManager(config, new CassandraKeyspaceResolver(config, null), sessions, [map]).EnsureAllTenantsAsync(CancellationToken.None);
+        var repository = new CassandraTimeSeriesRepository<PackedReading, SensorKey>(
+            sessions, new PreparedStatementCache(sessions), new CassandraKeyspaceResolver(config, new TestTenants("Test")), map, options, config);
+
+        var device = Guid.NewGuid();
+        var points = new[] { 0, 1, 744 }
+            .Select((length, i) => new PackedReading(device, "temp", Day1.AddMinutes(i),
+                Enumerable.Range(0, length).Select(b => (byte)b).ToArray(), i == 1 ? [7] : null))
+            .ToList();
+        await repository.AppendBatchAsync(points, CancellationToken.None);
+
+        var items = (await repository.QueryRangeAsync(new SensorKey(device, "temp"),
+            new TimeSeriesQuery(Day1, Day1.AddDays(1), Order: TimeSeriesOrder.OldestFirst), CancellationToken.None)).Items;
+
+        items.Should().HaveCount(3);
+        for (var i = 0; i < points.Count; i++)
+            items[i].Payload.Should().Equal(points[i].Payload);
+        items[0].Extra.Should().BeNull();
+        items[1].Extra.Should().Equal(7);
+        items[2].Extra.Should().BeNull();
     }
 
     [Fact, Trait("Category", "Cassandra")]

@@ -19,7 +19,8 @@ namespace BytLabs.DataAccess.Cassandra.TimeSeries;
 /// order, snake_cased. A scalar key (e.g. <see cref="Guid"/>) becomes one <c>series_key</c> column.</description></item>
 /// <item><description><c>bucket timestamp</c> and <c>ts timestamp</c> (UTC, millisecond precision).</description></item>
 /// <item><description>Value columns: the other public properties of <typeparamref name="TPoint"/>, except
-/// <c>SeriesKey</c>, <c>Timestamp</c>, the discriminator and properties whose column repeats a key column.</description></item>
+/// <c>SeriesKey</c>, <c>Timestamp</c>, the discriminator and properties whose column repeats a key column.
+/// Only a value column can be a <c>byte[]</c> (<c>blob</c>).</description></item>
 /// </list>
 /// Points are materialised through the constructor with the most parameters, binding parameters
 /// by name (<c>seriesKey</c>, <c>timestamp</c>, or a column); remaining settable value properties are set.
@@ -48,7 +49,8 @@ public sealed class TimeSeriesTableMap<TPoint, TKey> : ITimeSeriesTableDefinitio
         Options = options;
 
         // Key columns.
-        if (TryCqlType(typeof(TKey), out _))
+        // byte[] counts as a scalar here so that it is refused by name, not read as a type with properties.
+        if (TryCqlType(typeof(TKey), out _) || typeof(TKey) == typeof(byte[]))
         {
             _keyColumns.Add(MappedColumn.For(ScalarKeyColumn, typeof(TKey), null, typeof(TKey).Name));
         }
@@ -81,7 +83,7 @@ public sealed class TimeSeriesTableMap<TPoint, TKey> : ITimeSeriesTableDefinitio
             var column = ColumnFor(property);
             if (keyNames.Contains(column))
                 continue;
-            _valueColumns.Add(MappedColumn.For(column, property.PropertyType, property, $"{typeof(TPoint).Name}.{property.Name}"));
+            _valueColumns.Add(MappedColumn.For(column, property.PropertyType, property, $"{typeof(TPoint).Name}.{property.Name}", isValue: true));
         }
 
         var all = Columns;
@@ -326,12 +328,14 @@ public sealed class TimeSeriesTableMap<TPoint, TKey> : ITimeSeriesTableDefinitio
 
         public static MappedColumn Fixed(string name) => new(name, "timestamp", null);
 
-        public static MappedColumn For(string name, Type type, PropertyInfo? property, string describedAs)
+        public static MappedColumn For(string name, Type type, PropertyInfo? property, string describedAs, bool isValue = false)
         {
-            if (!TryCqlType(type, out var cqlType))
+            if (!TryCqlType(type, out var cqlType) && isValue && type == typeof(byte[]))
+                cqlType = "blob";
+            if (cqlType.Length == 0)
                 throw new InfrastructureException(
                     $"Property '{describedAs}' has type {type.Name}, which has no Cassandra column mapping " +
-                    "(supported: Guid, string, int, long, double, float, decimal, bool, DateTimeOffset, DateTime, enums, and their nullable forms).");
+                    "(supported: Guid, string, int, long, double, float, decimal, bool, DateTimeOffset, DateTime, enums, and their nullable forms; byte[] for value columns only).");
             if (!TimeSeriesOptionsBuilder<TPoint, TKey>.ValidName.IsMatch(name))
                 throw new InfrastructureException($"Column name '{name}' for '{describedAs}' is not a valid Cassandra identifier.");
             if (property != null && (name == BucketColumn || name == TimestampColumn))
