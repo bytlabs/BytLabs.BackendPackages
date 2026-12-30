@@ -15,9 +15,10 @@ provides and how to use it, with code examples. Packages are versioned together 
 ### Data access
 | Package | What it gives you |
 |---------|-------------------|
-| [BytLabs.DataAccess](BytLabs.DataAccess.md) | Provider-agnostic unit-of-work, command transactions, domain-event dispatch decorator |
+| [BytLabs.DataAccess](BytLabs.DataAccess.md) | Provider-agnostic unit-of-work, command transactions, domain-event dispatch decorator, multiple-data-sources builder |
 | [BytLabs.DataAccess.MongoDB](BytLabs.DataAccess.MongoDB.md) | MongoDB `IRepository`, per-tenant database, BSON setup, dynamic-data query helpers, health checks |
 | [BytLabs.DataAccess.EntityFramework](BytLabs.DataAccess.EntityFramework.md) | EF Core `IRepository`, config-driven per-tenant DbContext, unit of work, model helpers, health check |
+| [BytLabs.DataAccess.Cassandra](BytLabs.DataAccess.Cassandra.md) | Cassandra / Amazon Keyspaces `ITimeSeriesRepository`: keyspace per tenant, bucketed partitions, idempotent appends, expiry per row, paged range reads, range deletes |
 
 ### API / hosting
 | Package | What it gives you |
@@ -35,7 +36,7 @@ provides and how to use it, with code examples. Packages are versioned together 
 | Package | What it gives you |
 |---------|-------------------|
 | [BytLabs.States.Domain](BytLabs.States.Domain.md) | State-machine aggregates with rule-guarded transitions (RulesEngine) |
-| [BytLabs.Infrastructure](BytLabs.Infrastructure.md) | Placeholder; `InfrastructureException` only |
+| [BytLabs.Infrastructure](BytLabs.Infrastructure.md) | Placeholder; `InfrastructureException` and `DataSourceUnavailableException` only |
 
 ## How they fit together
 
@@ -54,6 +55,8 @@ flowchart LR
     Mongo --> MT[BytLabs.Multitenancy]
     Ef[BytLabs.DataAccess.EntityFramework] --> DataAccess
     Ef --> MT
+    Cass[BytLabs.DataAccess.Cassandra] --> DataAccess
+    Cass --> MT
     Gql[BytLabs.Api.Graphql] --> App
     Gql --> Domain
     Api[BytLabs.Api] --> App

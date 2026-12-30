@@ -13,6 +13,7 @@ $expected = @{
     'src/BytLabs.DataAccess/BytLabs.DataAccess/BytLabs.DataAccess.csproj'                                 = 'BytLabs.DataAccess'
     'src/BytLabs.DataAccess/BytLabs.DataAccess.MongoDB/BytLabs.DataAccess.MongoDB.csproj'                 = 'BytLabs.DataAccess.MongoDB'
     'src/BytLabs.DataAccess/BytLabs.DataAccess.EntityFramework/BytLabs.DataAccess.EntityFramework.csproj' = 'BytLabs.DataAccess.EntityFramework'
+    'src/BytLabs.DataAccess/BytLabs.DataAccess.Cassandra/BytLabs.DataAccess.Cassandra.csproj'             = 'BytLabs.DataAccess.Cassandra'
     'src/BytLabs.Api/BytLabs.Api/BytLabs.Api.csproj'                                                      = 'BytLabs.Api'
     'src/BytLabs.Api/BytLabs.Api.Graphql/BytLabs.Api.Graphql.csproj'                                    = 'BytLabs.Api.Graphql'
     'src/BytLabs.Multitenancy/BytLabs.Multitenancy/BytLabs.Multitenancy.csproj'                           = 'BytLabs.Multitenancy'

@@ -14,5 +14,15 @@
         {
 
         }
+
+        /// <summary>
+        /// Initializes a new instance of the InfrastructureException class with a specified error message and the exception that caused it.
+        /// </summary>
+        /// <param name="message">The message that describes the error that caused the exception.</param>
+        /// <param name="innerException">The exception that is the cause of this one.</param>
+        public InfrastructureException(string message, Exception innerException) : base(message, innerException)
+        {
+
+        }
     }
 }

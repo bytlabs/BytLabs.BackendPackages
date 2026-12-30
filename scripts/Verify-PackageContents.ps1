@@ -22,7 +22,7 @@ if (-not $SkipPack) {
 }
 
 $nupkgs = Get-ChildItem -Path $PackagesDir -Filter *.nupkg
-if ($nupkgs.Count -lt 11) { Write-Host "  FAIL: expected 11 nupkgs, found $($nupkgs.Count)"; exit 1 }
+if ($nupkgs.Count -lt 12) { Write-Host "  FAIL: expected 12 nupkgs, found $($nupkgs.Count)"; exit 1 }
 
 $failures = @()
 foreach ($nupkg in $nupkgs) {

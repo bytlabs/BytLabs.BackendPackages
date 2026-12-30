@@ -8,15 +8,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
 
       - name: Set up .NET
-        uses: actions/setup-dotnet@v2
+        uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0'
 
       - name: Restore NuGet packages
         run: dotnet restore ./BytLabs.BackendPackages.sln
+
+      # BytLabs.DataAccess.Cassandra.Test and the multi-source tests start cassandra:5 and mongo:7.0
+      # through Testcontainers, so they need the runner's Docker. Pulling the images first keeps a
+      # slow registry pull out of the container start-up timeout.
+      - name: Pre-pull test container images
+        run: |
+          docker pull cassandra:5
+          docker pull mongo:7.0
 
       - name: Run tests
         run: dotnet test ./BytLabs.BackendPackages.sln --configuration Release --no-restore

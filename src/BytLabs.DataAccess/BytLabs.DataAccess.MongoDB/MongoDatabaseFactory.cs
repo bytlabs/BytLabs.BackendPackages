@@ -14,7 +14,9 @@ namespace BytLabs.DataAccess.MongoDB
     {
         private readonly IMongoClient _mongoClient;
         private readonly MongoDatabaseConfiguration _databaseConfiguration;
-        private static readonly ConcurrentDictionary<string, IMongoDatabase> Databases = new ConcurrentDictionary<string, IMongoDatabase>();
+        // Per factory (one factory per data source, each with its own client), so two sources on
+        // different servers never share a cached database handle.
+        private readonly ConcurrentDictionary<string, IMongoDatabase> Databases = new ConcurrentDictionary<string, IMongoDatabase>();
 
         /// <summary>
         /// Initializes a new instance of the MongoDatabaseFactory class
@@ -31,20 +33,27 @@ namespace BytLabs.DataAccess.MongoDB
         }
 
         /// <summary>
-        /// Gets or creates a MongoDB database instance for the specified tenant
+        /// Gets or creates the MongoDB database of the specified tenant, named by this factory's own
+        /// <see cref="MongoDatabaseConfiguration"/> (database name and naming convention).
         /// </summary>
         /// <param name="tenantId">The tenant identifier</param>
-        /// <param name="databaseConfiguration">Additional database configuration options</param>
         /// <returns>A MongoDB database instance for the tenant</returns>
-        public IMongoDatabase GetDatabaseForTenant(TenantId tenantId, DatabaseConfiguration databaseConfiguration)
+        public IMongoDatabase GetDatabaseForTenant(TenantId tenantId)
         {
             GuardClause.ArgumentIsNotNull(tenantId, nameof(tenantId));
-            string multiTenantDatabaseName = MongoDatabaseHelper.GetDatabaseNameForTenant(_databaseConfiguration.DatabaseName, tenantId, databaseConfiguration);
+            string multiTenantDatabaseName = MongoDatabaseHelper.GetDatabaseNameForTenant(_databaseConfiguration.DatabaseName, tenantId, _databaseConfiguration);
 
-            return Databases.GetOrAdd(multiTenantDatabaseName, dbName =>
-            {
-                return _mongoClient.GetDatabase(dbName);
-            });
+            return Databases.GetOrAdd(multiTenantDatabaseName, dbName => _mongoClient.GetDatabase(dbName));
         }
+
+        /// <summary>
+        /// Gets or creates a MongoDB database instance for the specified tenant.
+        /// </summary>
+        /// <param name="tenantId">The tenant identifier</param>
+        /// <param name="databaseConfiguration">Ignored: the factory's own configuration decides the naming convention.</param>
+        /// <returns>A MongoDB database instance for the tenant</returns>
+        [Obsolete("The factory uses its own MongoDatabaseConfiguration; call GetDatabaseForTenant(TenantId).")]
+        public IMongoDatabase GetDatabaseForTenant(TenantId tenantId, DatabaseConfiguration databaseConfiguration)
+            => GetDatabaseForTenant(tenantId);
     }
 }

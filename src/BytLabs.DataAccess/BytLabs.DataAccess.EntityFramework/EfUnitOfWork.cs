@@ -1,4 +1,5 @@
 using BytLabs.Application.DataAccess;
+using BytLabs.DataAccess.UnitOfWork;
 using BytLabs.Infrastructure.Exceptions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -9,7 +10,7 @@ namespace BytLabs.DataAccess.EntityFramework;
 /// Entity Framework implementation of the Unit of Work pattern.
 /// Manages the ambient database transaction and flushes tracked changes on commit.
 /// </summary>
-public class EfUnitOfWork : IUnitOfWork
+public class EfUnitOfWork : IDataSourceUnitOfWork
 {
     /// <summary>
     /// Gets the current EF transaction, if one is active.
@@ -22,10 +23,26 @@ public class EfUnitOfWork : IUnitOfWork
     /// Initializes a new instance of the <see cref="EfUnitOfWork"/> class.
     /// </summary>
     /// <param name="database">The EF database context for the current request/tenant.</param>
-    public EfUnitOfWork(DbContext database)
+    public EfUnitOfWork(DbContext database) : this(database, "Default")
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="EfUnitOfWork"/> class for a named data source.
+    /// </summary>
+    /// <param name="database">The EF database context for the current request/tenant.</param>
+    /// <param name="dataSourceName">The name of the data source this unit of work belongs to.</param>
+    public EfUnitOfWork(DbContext database, string dataSourceName)
     {
         _database = database;
+        DataSourceName = dataSourceName;
     }
+
+    /// <inheritdoc />
+    public string DataSourceName { get; }
+
+    /// <summary>Always <c>true</c>: an EF source owns a database transaction.</summary>
+    public bool IsTransactional => true;
 
     public void Dispose()
     {

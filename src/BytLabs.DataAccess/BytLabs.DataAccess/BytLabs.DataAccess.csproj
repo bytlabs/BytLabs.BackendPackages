@@ -10,7 +10,8 @@
   </PropertyGroup>
 
 	<ItemGroup>
-		<None Include="..\..\..\README.md" Pack="true" PackagePath="\"/>
+		<InternalsVisibleTo Include="BytLabs.DataAccess.Test" />
+		<None Include="..\..\..\README.md" Pack="true" PackagePath="\"/>
 		<!-- The package's own reference, so a consuming agent can read it from the
 		     NuGet cache at the exact version installed. -->
 		<None Include="..\..\..\docs\libraries\BytLabs.DataAccess.md" Pack="true" PackagePath="docs\" />
@@ -19,8 +20,10 @@
 	<ItemGroup>
 		<PackageReference Include="GuardClauses" Version="1.2.4" />
 		<PackageReference Include="Humanizer.Core" Version="2.14.1" />
+		<PackageReference Include="Microsoft.Extensions.Configuration.Abstractions" Version="8.0.0" />
 		<PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="8.0.2" />
 		<PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="8.0.0" />
+		<PackageReference Include="Microsoft.Extensions.Options" Version="8.0.2" />
 		<PackageReference Include="Scrutor" Version="4.2.2" />
 	</ItemGroup>
 

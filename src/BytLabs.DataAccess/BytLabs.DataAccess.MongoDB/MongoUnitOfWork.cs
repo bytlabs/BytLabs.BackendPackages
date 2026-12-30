@@ -1,4 +1,4 @@
-using BytLabs.Application.DataAccess;
+using BytLabs.DataAccess.UnitOfWork;
 using BytLabs.Infrastructure.Exceptions;
 using MongoDB.Driver;
 
@@ -8,7 +8,7 @@ namespace BytLabs.DataAccess.MongoDB;
 /// MongoDB implementation of the Unit of Work pattern.
 /// Manages database transactions and session lifecycle.
 /// </summary>
-public class MongoUnitOfWork : IUnitOfWork
+public class MongoUnitOfWork : IDataSourceUnitOfWork
 {
     /// <summary>
     /// Gets the current MongoDB client session handle, if a transaction is active
@@ -20,10 +20,31 @@ public class MongoUnitOfWork : IUnitOfWork
     /// Initializes a new instance of the MongoUnitOfWork class
     /// </summary>
     /// <param name="mongoDatabase">The MongoDB database instance</param>
-    public MongoUnitOfWork(IMongoDatabase mongoDatabase)
+    public MongoUnitOfWork(IMongoDatabase mongoDatabase) : this(mongoDatabase, "Default", true)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the MongoUnitOfWork class for a named data source.
+    /// </summary>
+    /// <param name="mongoDatabase">The MongoDB database instance</param>
+    /// <param name="dataSourceName">The name of the data source this unit of work belongs to.</param>
+    /// <param name="isTransactional">The source's <c>UseTransactions</c> setting.</param>
+    public MongoUnitOfWork(IMongoDatabase mongoDatabase, string dataSourceName, bool isTransactional)
     {
         _database = mongoDatabase;
+        DataSourceName = dataSourceName;
+        IsTransactional = isTransactional;
     }
+
+    /// <inheritdoc />
+    public string DataSourceName { get; }
+
+    /// <summary>
+    /// Gets whether this source takes part in the command transaction (its <c>UseTransactions</c>
+    /// setting). A non-transactional source writes immediately and is never rolled back.
+    /// </summary>
+    public bool IsTransactional { get; }
 
     public void Dispose()
     {

@@ -7,7 +7,8 @@ description: Use when creating a new .NET service on the BytLabs packages, or ad
 
 ## Which packages to reference
 
-Requirements: **.NET 8 SDK**, and **MongoDB ≥ 4.2** if using the Mongo provider.
+Requirements: **.NET 8 SDK**, **MongoDB ≥ 4.2** if using the Mongo provider, and Apache
+Cassandra 4+ or Amazon Keyspaces if using the Cassandra time-series provider.
 
 Packages are versioned together. With central package management
 (`Directory.Packages.props`):
@@ -15,7 +16,7 @@ Packages are versioned together. With central package management
 ```xml
 <PropertyGroup>
   <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
-  <BytLabsPackageVersion>5.2.0</BytLabsPackageVersion>
+  <BytLabsPackageVersion>5.4.0</BytLabsPackageVersion>
 </PropertyGroup>
 <ItemGroup>
   <PackageVersion Include="BytLabs.Domain"             Version="$(BytLabsPackageVersion)" />
@@ -27,9 +28,10 @@ Packages are versioned together. With central package management
 </ItemGroup>
 ```
 
-Choose **one** persistence package: `BytLabs.DataAccess.MongoDB` (default) or
-`BytLabs.DataAccess.EntityFramework`. `BytLabs.Api.Graphql` and `BytLabs.States.Domain` are
-optional. `BytLabs.Multitenancy` and `BytLabs.Observability` come in transitively via
+Choose **one** aggregate store: `BytLabs.DataAccess.MongoDB` (default) or
+`BytLabs.DataAccess.EntityFramework`. Add `BytLabs.DataAccess.Cassandra` only for time-series data,
+wired next to it with `services.AddDataAccess(configuration)` (see `bytlabs-data-access`).
+`BytLabs.Api.Graphql` and `BytLabs.States.Domain` are optional. `BytLabs.Multitenancy` and `BytLabs.Observability` come in transitively via
 `BytLabs.Api`.
 
 ## The builder chain — the order is compiler-enforced

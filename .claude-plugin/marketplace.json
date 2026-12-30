@@ -1,12 +1,14 @@
 {
   "name": "bytlabs",
-  "owner": { "name": "BytLabs" },
+  "owner": {
+    "name": "BytLabs"
+  },
   "description": "Skills for building .NET microservices on the BytLabs backend packages.",
   "plugins": [
     {
       "name": "bytlabs",
       "source": "./plugins/bytlabs",
-      "description": "Build .NET microservices on the BytLabs backend packages: DDD aggregates, CQRS, MongoDB/EF persistence, multitenancy, GraphQL, and observability."
+      "description": "Build .NET microservices on the BytLabs backend packages: DDD aggregates, CQRS, MongoDB/EF persistence, Cassandra / Amazon Keyspaces time series, multiple data sources per service, multitenancy, GraphQL, and observability."
     }
   ]
 }

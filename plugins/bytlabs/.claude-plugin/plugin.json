@@ -1,11 +1,25 @@
 {
   "name": "bytlabs",
-  "description": "Build .NET microservices on the BytLabs backend packages: DDD aggregates, CQRS, MongoDB/EF persistence, multitenancy, GraphQL, and observability.",
-  "version": "5.2.0",
-  "author": { "name": "BytLabs" },
+  "description": "Build .NET microservices on the BytLabs backend packages: DDD aggregates, CQRS, MongoDB/EF persistence, Cassandra / Amazon Keyspaces time series, multiple data sources per service, multitenancy, GraphQL, and observability.",
+  "version": "5.4.0",
+  "author": {
+    "name": "BytLabs"
+  },
   "homepage": "https://github.com/BytLabs/BytLabs.BackendPackages",
   "repository": "https://github.com/BytLabs/BytLabs.BackendPackages",
   "license": "MIT",
-  "keywords": ["dotnet", "ddd", "cqrs", "graphql", "mongodb", "multitenancy"],
-  "experimental": { "evals": "evals" }
+  "keywords": [
+    "dotnet",
+    "ddd",
+    "cqrs",
+    "graphql",
+    "mongodb",
+    "multitenancy",
+    "cassandra",
+    "keyspaces",
+    "time-series"
+  ],
+  "experimental": {
+    "evals": "evals"
+  }
 }

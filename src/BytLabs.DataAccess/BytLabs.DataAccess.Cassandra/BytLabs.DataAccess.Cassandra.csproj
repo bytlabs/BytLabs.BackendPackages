@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PackageId>BytLabs.DataAccess.Cassandra</PackageId>
+    <Description>Cassandra / AWS Keyspaces time-series repository for BytLabs: keyspace-per-tenant, bucketed partitions, idempotent appends and paged time-range reads.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\..\README.md" Pack="true" PackagePath="\" />
+    <!-- The package's own reference, so a consuming agent can read it from the
+         NuGet cache at the exact version installed. -->
+    <None Include="..\..\..\docs\libraries\BytLabs.DataAccess.Cassandra.md" Pack="true" PackagePath="docs\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="BytLabs.DataAccess.Cassandra.Test" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="CassandraCSharpDriver" Version="3.23.0" />
+    <PackageReference Include="GuardClauses" Version="1.2.4" />
+    <PackageReference Include="Microsoft.Extensions.Diagnostics.HealthChecks" Version="8.0.10" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="8.0.2" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="8.0.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\BytLabs.Multitenancy\BytLabs.Multitenancy\BytLabs.Multitenancy.csproj" />
+    <ProjectReference Include="..\BytLabs.DataAccess\BytLabs.DataAccess.csproj" />
+  </ItemGroup>
+
+</Project>
