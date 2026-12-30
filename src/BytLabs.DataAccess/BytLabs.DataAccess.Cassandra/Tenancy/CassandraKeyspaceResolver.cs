@@ -35,8 +35,6 @@ public sealed class CassandraKeyspaceResolver
     {
         GuardClause.ArgumentIsNotNull(config, nameof(config));
         _tenants = tenants;
-        if (config.AllowUnlistedTenants)
-            EnsurePrefixForUnlisted(config.KeyspacePrefix);
         _config = config;
         _keyspaces = BuildMap(config);
         _owners = _keyspaces.ToDictionary(pair => pair.Value, pair => pair.Key, StringComparer.Ordinal);
@@ -84,6 +82,9 @@ public sealed class CassandraKeyspaceResolver
 
     internal static Dictionary<string, string> BuildMap(CassandraDatabaseConfiguration config)
     {
+        if (config.AllowUnlistedTenants)
+            EnsurePrefixForUnlisted(config.KeyspacePrefix);
+
         var map = new Dictionary<string, string>(StringComparer.Ordinal);
         var owners = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var tenant in config.Tenants)

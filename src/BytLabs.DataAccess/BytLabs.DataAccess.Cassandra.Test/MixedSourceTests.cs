@@ -140,6 +140,12 @@ public class MixedSourceTests(CassandraFixture cassandra) : IDisposable
             .Should().Throw<NotSupportedException>();
 
     [Fact]
+    public void AddCassandra_unlisted_tenants_without_a_prefix_fails_at_registration()
+        => FluentActions.Invoking(() => new ServiceCollection().AddDataAccess()
+                .AddCassandra("Telemetry", new CassandraDatabaseConfiguration { ContactPoints = ["x"], AllowUnlistedTenants = true }))
+            .Should().Throw<InfrastructureException>().WithMessage("*KeyspacePrefix*AllowUnlistedTenants*");
+
+    [Fact]
     public void WithTimeSeries_twice_for_same_point_throws()
         => FluentActions.Invoking(() => new ServiceCollection().AddDataAccess()
                 .AddCassandra("Telemetry", new CassandraDatabaseConfiguration { ContactPoints = ["x"] })

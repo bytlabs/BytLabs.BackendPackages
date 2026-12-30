@@ -64,7 +64,8 @@ public class CassandraDatabaseConfiguration : DatabaseConfiguration
     /// Also accept a tenant that is not in <see cref="Tenants"/>; its keyspace is
     /// <c>CassandraKeyspaceNaming.ForUnlisted</c>. Default <c>false</c>. <c>CreateIfMissing</c> makes
     /// no keyspace for such a tenant at host start. Needs a <see cref="KeyspacePrefix"/> of 1 to 24
-    /// characters after cleaning.
+    /// characters after cleaning. On a shared cluster, no source's prefix may start with another's followed
+    /// by <c>_</c>: <c>app</c> with id <c>logs_acme</c> names the same keyspace as <c>app_logs</c> with id <c>acme</c>.
     /// <para>
     /// Listing a tenant that already has data as an unlisted one would move it to another keyspace:
     /// list it with <c>Keyspace = CassandraKeyspaceNaming.ForUnlisted(prefix, id)</c>.
