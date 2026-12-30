@@ -4,6 +4,7 @@ using BytLabs.DataAccess.Cassandra.Session;
 using BytLabs.DataAccess.Cassandra.Tenancy;
 using BytLabs.DataAccess.Cassandra.Test.Model;
 using BytLabs.DataAccess.Cassandra.TimeSeries;
+using Cassandra;
 using FluentAssertions;
 
 namespace BytLabs.DataAccess.Cassandra.Test;
@@ -137,6 +138,22 @@ public class TimeSeriesReadTests(CassandraFixture cassandra)
             new TimeSeriesQuery(Day1, Day1.AddDays(1), PageSize: 3, ContinuationToken: corrupted), CancellationToken.None);
 
         await reuse.Should().ThrowAsync<ArgumentException>().WithMessage("Invalid continuation token*");
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task A_good_token_on_a_table_that_is_gone_is_not_called_invalid()
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "r_dropped");
+        var device = Guid.NewGuid();
+        await SeedAsync(h, device, Enumerable.Range(0, 10).Select(i => Day1.AddMinutes(i)));
+        var key = new SensorKey(device, "temp");
+        var page = await h.Repository.QueryRangeAsync(key, new TimeSeriesQuery(Day1, Day1.AddDays(1), PageSize: 3), CancellationToken.None);
+        await h.Session.ExecuteAsync(new SimpleStatement($"DROP TABLE {h.KeyspaceOf("Test")}.r_dropped"));
+
+        var next = () => h.Repository.QueryRangeAsync(key,
+            new TimeSeriesQuery(Day1, Day1.AddDays(1), PageSize: 3, ContinuationToken: page.ContinuationToken), CancellationToken.None);
+
+        await next.Should().ThrowAsync<InvalidQueryException>();
     }
 
     [Theory, Trait("Category", "Cassandra")]

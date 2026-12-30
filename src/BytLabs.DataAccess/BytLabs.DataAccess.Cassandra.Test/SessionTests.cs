@@ -674,6 +674,10 @@ public class LimitedRequestTests
         // What cassandra:5 answers to a paging state it cannot read.
         { new ProtocolErrorException("Invalid value for the paging state"), true },
         { new InvalidQueryException("invalid"), true },
+        // A table that is being cleared or a tenant that is gone, in the words of several versions.
+        { new InvalidQueryException("table bytlabs_test.positions does not exist"), false },
+        { new InvalidQueryException("Keyspace bytlabs_test does not exist"), false },
+        { new InvalidQueryException("unconfigured table positions"), false },
         { new ServerErrorException("bug"), false },
         { new UnauthorizedException("no"), false },
         { new UnavailableException(ConsistencyLevel.LocalQuorum, 2, 1), false },

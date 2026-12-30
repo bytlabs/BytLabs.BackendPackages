@@ -76,6 +76,7 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
         var cursor = token?.BucketStart ?? (newestFirst ? lastBucket : firstBucket);
         var paging = token?.PagingBytes;
 
+        ct.ThrowIfCancellationRequested();
         if (_schemaGate != null)
             await _schemaGate.EnsureAsync(_keyspaces.CurrentTenantId(), ct);
 
@@ -127,9 +128,13 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
     }
 
     // Not every QueryValidationException: the driver counts the errors of a busy or failing server and of
-    // missing rights among them. cassandra:5 answers a paging state it cannot read with a protocol error.
+    // missing rights among them. cassandra:5 answers a paging state it cannot read with a protocol error. A table
+    // or keyspace that is not there, as while a tenant is cleared on Amazon Keyspaces, says nothing about the token.
     internal static bool IsRefusedPagingState(Exception ex)
-        => ex is ProtocolErrorException or InvalidQueryException;
+        => ex is ProtocolErrorException
+           || (ex is InvalidQueryException
+               && !ex.Message.Contains("does not exist", StringComparison.OrdinalIgnoreCase)
+               && !ex.Message.Contains("unconfigured table", StringComparison.OrdinalIgnoreCase));
 
     private string SelectCql(string keyspace, bool newestFirst)
     {

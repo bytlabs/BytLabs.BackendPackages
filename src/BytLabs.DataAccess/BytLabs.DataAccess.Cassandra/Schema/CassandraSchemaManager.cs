@@ -197,27 +197,41 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
     /// <summary>
     /// Waits until a table whose <c>CREATE</c> was taken is ACTIVE, sending it again while the table is gone. Sent
     /// again, it can be refused because the table is on its way after all, so a refusal is not judged by its text:
-    /// it surfaces only when the table is still gone at the time limit.
+    /// it surfaces only when the table is still gone at the time limit. A status read without an answer says neither
+    /// "gone" nor "ACTIVE".
     /// </summary>
     private static async Task WaitUntilActiveAsync(Func<Task<string?>> readStatus, Func<Task> create, string table,
         TimeSpan limit, TimeSpan pollInterval, CancellationToken ct)
     {
         var deadline = DateTimeOffset.UtcNow + limit;
         InvalidQueryException? refused = null;
+        Exception? unanswered = null;
+        var last = "not read";
         while (true)
         {
-            var status = await readStatus();
-            if (IsActive(status))
-                return;
-            if (DateTimeOffset.UtcNow >= deadline)
+            var isGone = false;
+            try
             {
-                if (IsGone(status) && refused != null)
-                    ExceptionDispatchInfo.Throw(refused);
-                throw new InfrastructureException(
-                    $"Amazon Keyspaces table {table} did not become ACTIVE within {limit} (last status: {status ?? "missing"}).");
+                var status = await readStatus();
+                if (IsActive(status))
+                    return;
+                isGone = IsGone(status);
+                last = status ?? "missing";
+            }
+            catch (Exception e) when (IsUnanswered(e))
+            {
+                unanswered = e;
             }
 
-            if (IsGone(status))
+            if (DateTimeOffset.UtcNow >= deadline)
+            {
+                if (isGone && refused != null)
+                    ExceptionDispatchInfo.Throw(refused);
+                throw new InfrastructureException(
+                    $"Amazon Keyspaces table {table} did not become ACTIVE within {limit} (last status: {last}).", unanswered!);
+            }
+
+            if (isGone)
             {
                 try
                 {
@@ -292,7 +306,7 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
     /// Sends an <c>ALTER TABLE … ADD</c> until the column is there. A refused one is not judged by its text:
     /// the column is looked for, for up to <paramref name="lookLimit"/>, since another process may be adding
     /// it; a table that is not ACTIVE is waited for and the statement sent again, until <paramref name="limit"/>.
-    /// Otherwise the refusal surfaces. When that wait gives up, the refusal is its cause.
+    /// A look without an answer is repeated until <paramref name="limit"/> too. Otherwise the refusal surfaces. When that wait gives up, the refusal is its cause.
     /// </summary>
     internal static async Task AlterUntilAddedAsync(Func<Task> alter, Func<Task<bool>> isAdded, Func<Task<bool>> isActive,
         Func<Task> waitActive, TimeSpan limit, TimeSpan lookLimit, TimeSpan lookDelay, CancellationToken ct)
@@ -310,12 +324,22 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
                 var lookUntil = DateTimeOffset.UtcNow + lookLimit;
                 while (true)
                 {
-                    if (await isAdded())
-                        return;
-                    // Also looked at after a delay: the status can still read ACTIVE just after an ALTER.
-                    if (!await isActive())
+                    bool? active = null;
+                    try
+                    {
+                        if (await isAdded())
+                            return;
+                        // Also looked at after a delay: the status can still read ACTIVE just after an ALTER.
+                        active = await isActive();
+                    }
+                    catch (Exception e) when (IsUnanswered(e))
+                    {
+                        // Not known, so neither busy nor refused for good.
+                    }
+
+                    if (active == false)
                         break;
-                    if (DateTimeOffset.UtcNow >= lookUntil)
+                    if (DateTimeOffset.UtcNow >= (active == null ? deadline : lookUntil))
                         throw;
                     await Task.Delay(lookDelay, ct);
                 }
@@ -467,6 +491,9 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
         return rows.FirstOrDefault()?.GetValue<string>("status");
     }
 
+    /// <summary>The server took too long or could not be reached, which can be over a moment later.</summary>
+    private static bool IsUnanswered(Exception e) => e is TimeoutException or DataSourceUnavailableException;
+
     private static bool IsActive(string? status) => Is(status, "ACTIVE");
 
     // Not listed, or listed as dropped. One still being dropped is not gone.
@@ -492,17 +519,28 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
     private Task WaitAsync(Func<Task<(bool Done, string Last)>> check, string failure, CancellationToken ct)
         => WaitAsync(check, failure, _config.Schema.ActivePollTimeout, PollInterval, ct);
 
+    // A check without an answer is not the end of the wait: a table may have been dropped and must be made again.
     private static async Task WaitAsync(Func<Task<(bool Done, string Last)>> check, string failure, TimeSpan limit,
         TimeSpan pollInterval, CancellationToken ct)
     {
         var deadline = DateTimeOffset.UtcNow + limit;
+        Exception? unanswered = null;
+        var last = "not read";
         while (true)
         {
-            var (done, last) = await check();
-            if (done)
-                return;
+            try
+            {
+                (var done, last) = await check();
+                if (done)
+                    return;
+            }
+            catch (Exception e) when (IsUnanswered(e))
+            {
+                unanswered = e;
+            }
+
             if (DateTimeOffset.UtcNow >= deadline)
-                throw new InfrastructureException($"{failure} within {limit} (last status: {last}).");
+                throw new InfrastructureException($"{failure} within {limit} (last status: {last}).", unanswered!);
             await Task.Delay(pollInterval, ct);
         }
     }

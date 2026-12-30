@@ -63,11 +63,16 @@ internal static class LimitedRequest
     /// </summary>
     /// <exception cref="TimeoutException"><paramref name="limit"/> has passed.</exception>
     public static Task<T> WithinAsync<T>(this Task<T> task, TimeSpan limit, CancellationToken ct)
+        => task.ObserveError().WaitAsync(limit, ct);
+
+    /// <summary>Observes the error <paramref name="task"/> may have after everyone has stopped waiting for it.</summary>
+    /// <returns>The same task.</returns>
+    public static TTask ObserveError<TTask>(this TTask task) where TTask : Task
     {
         if (!task.IsCompleted)
             _ = task.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-        return task.WaitAsync(limit, ct);
+        return task;
     }
 
     /// <summary>

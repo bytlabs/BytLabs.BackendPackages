@@ -80,17 +80,22 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
         GuardClause.ArgumentIsNotNull(point!, nameof(point));
         ct.ThrowIfCancellationRequested();
 
-        var ttl = TtlSeconds(expiresAt, _options.Ttl, _clock.GetUtcNow(), out var expired);
-        if (expired)
+        // Before the gate: a row that is not written makes no schema.
+        if (expiresAt <= _clock.GetUtcNow())
             return;
 
         // Before the request's time limit starts: making a schema has its own.
         if (_schemaGate != null)
             await _schemaGate.EnsureAsync(_keyspaces.CurrentTenantId(), ct);
 
+        // After the gate, which can take minutes.
+        var ttl = TtlSeconds(expiresAt, _options.Ttl, _clock.GetUtcNow(), out var expired);
+        if (expired)
+            return;
+
         var deadline = _sessions.StartRequest();
         var insert = await _statements.GetAsync(InsertCql(_keyspaces.ResolveCurrent(), ttl.HasValue), deadline, ct);
-        var statement = Bind(insert, point, ttl)
+        var statement = Bind(insert, _map.RowValues(point), ttl)
             .SetConsistencyLevel(_sessions.Consistency)
             .SetIdempotence(true);
         await ExecuteAsync(statement, deadline, ct);
@@ -105,7 +110,8 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
     /// Points are grouped by partition <c>(series, bucket)</c>; each group is sent as unlogged batches
     /// of at most <c>MaxBatchSize</c> statements, with at most <c>MaxConcurrentWrites</c> batches in
     /// flight. If a batch fails, the others still complete and the first failure is rethrown.
-    /// <c>RequestTimeout</c> holds for each batch; use <paramref name="ct"/> to limit the whole call.
+    /// Of several points for one row, only the last is sent, whole: Cassandra would mix writes of one time,
+    /// column by column. <c>RequestTimeout</c> holds for each batch; use <paramref name="ct"/> to limit the whole call.
     /// </remarks>
     public async Task AppendBatchAsync(IReadOnlyCollection<TPoint> points, Func<TPoint, DateTimeOffset?> expiresAt, CancellationToken ct)
     {
@@ -115,40 +121,48 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
             return;
         ct.ThrowIfCancellationRequested();
 
-        // One "now" for the whole call, so points with the same expiry get the same TTL.
+        // Before the gate: a batch with nothing to write makes no schema.
+        var expiring = points.Select(point => (Point: point, ExpiresAt: expiresAt(point))).ToList();
         var now = _clock.GetUtcNow();
-        var live = new List<(TPoint Point, int? Ttl)>(points.Count);
-        foreach (var point in points)
-        {
-            var ttl = TtlSeconds(expiresAt(point), _options.Ttl, now, out var expired);
-            if (!expired)
-                live.Add((point, ttl));
-        }
-
-        if (live.Count == 0)
+        if (expiring.TrueForAll(row => row.ExpiresAt <= now))
             return;
 
         if (_schemaGate != null)
             await _schemaGate.EnsureAsync(_keyspaces.CurrentTenantId(), ct);
 
+        // After the gate, which can take minutes. One "now" for the whole call, so points with the same expiry
+        // get the same TTL.
+        now = _clock.GetUtcNow();
+        var live = new List<(object?[] Values, int? Ttl)>(expiring.Count);
+        foreach (var (point, expiry) in expiring)
+        {
+            var ttl = TtlSeconds(expiry, _options.Ttl, now, out var expired);
+            if (!expired)
+                live.Add((_map.RowValues(point), ttl));
+        }
+
+        if (live.Count == 0)
+            return;
+        live = LastOfEachRow(live);
+
         var deadline = _sessions.StartRequest();
         var keyspace = _keyspaces.ResolveCurrent();
-        var expiring = live.Any(row => row.Ttl.HasValue)
+        var insertWithTtl = live.Any(row => row.Ttl.HasValue)
             ? await _statements.GetAsync(InsertCql(keyspace, withTtl: true), deadline, ct)
             : null;
-        var lasting = live.Any(row => !row.Ttl.HasValue)
+        var insert = live.Any(row => !row.Ttl.HasValue)
             ? await _statements.GetAsync(InsertCql(keyspace, withTtl: false), deadline, ct)
             : null;
         var maxBatch = Math.Max(1, _config.MaxBatchSize);
 
         var batches = live
-            .GroupBy(row => PartitionOf(row.Point), PartitionComparer.Instance)
+            .GroupBy(row => _map.PartitionValues(row.Values), ValuesComparer.Instance)
             .SelectMany(group => group.Chunk(maxBatch))
             .Select(chunk =>
             {
                 var batch = new BatchStatement().SetBatchType(BatchType.Unlogged);
-                foreach (var (point, ttl) in chunk)
-                    batch.Add(Bind(ttl.HasValue ? expiring! : lasting!, point, ttl));
+                foreach (var (values, ttl) in chunk)
+                    batch.Add(Bind(ttl.HasValue ? insertWithTtl! : insert!, values, ttl));
                 batch.SetConsistencyLevel(_sessions.Consistency);
                 batch.SetIdempotence(true);
                 return batch;
@@ -201,22 +215,33 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
         => $"INSERT INTO {keyspace}.{_options.Table} ({_columnList}) VALUES ({_placeholders})"
            + (withTtl ? " USING TTL ?" : string.Empty);
 
-    private BoundStatement Bind(PreparedStatement insert, TPoint point, int? ttl)
+    private static BoundStatement Bind(PreparedStatement insert, object?[] values, int? ttl)
+        => insert.Bind(ttl is { } seconds ? [.. values, seconds] : values);
+
+    /// <summary>
+    /// Leaves out each row that a later one overwrites; the others keep their order. The rows of a batch share one
+    /// write time, and of two writes with the same time Cassandra keeps the higher value of each column.
+    /// </summary>
+    private List<(object?[] Values, int? Ttl)> LastOfEachRow(List<(object?[] Values, int? Ttl)> rows)
     {
-        var values = _map.RowValues(point);
-        if (ttl is { } seconds)
-            values = values.Append(seconds).ToArray();
-        return insert.Bind(values);
+        if (rows.Count == 1)
+            return rows;
+
+        var seen = new HashSet<object?[]>(rows.Count, ValuesComparer.Instance);
+        var last = new List<(object?[] Values, int? Ttl)>(rows.Count);
+        for (var i = rows.Count - 1; i >= 0; i--)
+        {
+            if (seen.Add(_map.StoredKey(rows[i].Values)))
+                last.Add(rows[i]);
+        }
+
+        last.Reverse();
+        return last;
     }
 
-    private object?[] PartitionOf(TPoint point)
-        => _map.KeyValues(point.SeriesKey)
-            .Append(TimeBucketMath.Floor(point.Timestamp, _options.Bucket))
-            .ToArray();
-
-    private sealed class PartitionComparer : IEqualityComparer<object?[]>
+    private sealed class ValuesComparer : IEqualityComparer<object?[]>
     {
-        public static readonly PartitionComparer Instance = new();
+        public static readonly ValuesComparer Instance = new();
 
         public bool Equals(object?[]? x, object?[]? y) => x != null && y != null && x.SequenceEqual(y);
 

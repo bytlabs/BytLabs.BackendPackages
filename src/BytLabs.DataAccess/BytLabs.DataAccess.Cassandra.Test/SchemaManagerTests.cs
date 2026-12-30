@@ -1,3 +1,4 @@
+using System.Net;
 using BytLabs.DataAccess.Cassandra.Configuration;
 using BytLabs.DataAccess.Cassandra.Schema;
 using BytLabs.DataAccess.Cassandra.Session;
@@ -185,6 +186,89 @@ public class SchemaManagerTests(CassandraFixture cassandra)
 
         await act.Should().ThrowAsync<InvalidQueryException>().WithMessage("some text");
         creates.Should().Be(sent);
+    }
+
+    public static TheoryData<Exception> UnansweredReads() => new()
+    {
+        new TimeoutException("no answer"),
+        new DataSourceUnavailableException("Cassandra cannot be reached.", new NoHostAvailableException(new Dictionary<IPEndPoint, Exception>())),
+    };
+
+    [Theory, MemberData(nameof(UnansweredReads))]
+    public async Task A_status_read_without_an_answer_is_not_the_end_of_the_wait(Exception unanswered)
+    {
+        // One in each of the two waits. In the second it must not read as "gone": that would create the table again.
+        object?[] reads = [unanswered, null, unanswered, "CREATING", unanswered, "ACTIVE"];
+        var read = 0;
+        var creates = 0;
+
+        await CassandraSchemaManager.CreateUntilActiveAsync(
+            () => reads[read++] is var next && next is Exception e ? Task.FromException<string?>(e) : Task.FromResult((string?)next),
+            () =>
+            {
+                creates++;
+                return Task.CompletedTask;
+            },
+            "t", TimeSpan.FromMinutes(1), TimeSpan.Zero, CancellationToken.None);
+
+        read.Should().Be(reads.Length);
+        creates.Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(0, "*was not dropped*")]
+    [InlineData(1, "*did not become ACTIVE*")]
+    public async Task A_wait_that_gives_up_keeps_the_last_unanswered_read_as_its_cause(int answered, string message)
+    {
+        var read = 0;
+        Exception? last = null;
+
+        var act = () => CassandraSchemaManager.CreateUntilActiveAsync(
+            () => read++ < answered ? Task.FromResult<string?>(null) : Task.FromException<string?>(last = new TimeoutException($"read {read}")),
+            () => Task.CompletedTask,
+            "t", TimeSpan.FromMilliseconds(30), TimeSpan.FromMilliseconds(10), CancellationToken.None);
+
+        (await act.Should().ThrowExactlyAsync<InfrastructureException>().WithMessage(message)).Which.InnerException.Should().BeSameAs(last);
+        read.Should().BeGreaterThan(answered + 1);
+    }
+
+    [Fact]
+    public async Task Another_error_of_a_status_read_surfaces_at_once()
+    {
+        var act = () => CassandraSchemaManager.CreateUntilActiveAsync(
+            () => Task.FromException<string?>(new UnauthorizedException("no")), () => Task.CompletedTask,
+            "t", TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), CancellationToken.None);
+
+        await act.Should().ThrowAsync<UnauthorizedException>();
+    }
+
+    [Fact]
+    public async Task A_clear_that_loses_the_connection_after_the_drop_still_creates_the_table()
+    {
+        var sent = new List<string>();
+        var session = new Mock<ISession>();
+        session.Setup(s => s.ExecuteAsync(It.IsAny<IStatement>())).Returns((IStatement statement) =>
+        {
+            sent.Add(((SimpleStatement)statement).QueryString);
+            // The first look at the status, right after the drop.
+            return sent.Count == 2
+                ? Task.FromException<RowSet>(new NoHostAvailableException(new Dictionary<IPEndPoint, Exception>()))
+                : Task.FromResult(new RowSet());
+        });
+        var config = new CassandraDatabaseConfiguration
+        {
+            Flavor = CassandraFlavor.Keyspaces, ContactPoints = ["x"], Schema = { ActivePollTimeout = TimeSpan.FromSeconds(1) }
+        };
+        using var sessions = new CassandraSessionFactory(config);
+        var table = SensorTable();
+        var manager = new CassandraSchemaManager(config, new CassandraKeyspaceResolver(config, null), sessions, [table]);
+
+        var act = () => manager.RecreateTableAsync(session.Object, "tenant_a", table, CancellationToken.None);
+
+        // It gets as far as waiting for the new table, which this server never lists.
+        await act.Should().ThrowAsync<InfrastructureException>().WithMessage("*did not become ACTIVE*");
+        sent[0].Should().StartWith("DROP");
+        sent.Should().Contain(cql => cql.StartsWith("CREATE TABLE", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -481,6 +565,29 @@ public class SchemaManagerTests(CassandraFixture cassandra)
         alter.Waits.Should().Be(1);
     }
 
+    [Theory, MemberData(nameof(UnansweredReads))]
+    public async Task A_look_for_a_column_without_an_answer_is_not_the_end_of_the_wait(Exception unanswered)
+    {
+        var alter = new Alter(refusals: 1) { AddedAfterLooks = 3, UnansweredLooks = 2, Unanswered = unanswered };
+
+        // Not even past the look limit: nobody could say that the table is ACTIVE without the column.
+        await alter.RunAsync(lookLimit: TimeSpan.Zero);
+
+        alter.Sent.Should().Be(1);
+        alter.Looks.Should().Be(3);
+    }
+
+    [Fact]
+    public async Task A_refused_alter_whose_column_cannot_be_looked_for_surfaces_at_the_time_limit()
+    {
+        var alter = new Alter(refusals: 1) { UnansweredLooks = int.MaxValue, Unanswered = new TimeoutException() };
+
+        var act = () => alter.RunAsync(lookLimit: TimeSpan.Zero, limit: TimeSpan.FromMilliseconds(30));
+
+        await act.Should().ThrowAsync<InvalidQueryException>().WithMessage("refused");
+        alter.Looks.Should().BeGreaterThan(1);
+    }
+
     [Fact]
     public async Task A_refused_alter_of_an_active_table_without_the_column_surfaces()
     {
@@ -528,6 +635,11 @@ public class SchemaManagerTests(CassandraFixture cassandra)
         /// <summary>The column is listed from this look on; never when zero.</summary>
         public int AddedAfterLooks { get; init; }
 
+        /// <summary>How many of the first looks end with <see cref="Unanswered"/>.</summary>
+        public int UnansweredLooks { get; init; }
+
+        public Exception? Unanswered { get; init; }
+
         /// <summary>The table reads busy after this many ACTIVE reads, until waited for; never when <c>null</c>.</summary>
         public int? BusyAfterReads { get; init; }
 
@@ -543,7 +655,9 @@ public class SchemaManagerTests(CassandraFixture cassandra)
         public Task RunAsync(TimeSpan lookLimit, TimeSpan? limit = null)
             => CassandraSchemaManager.AlterUntilAddedAsync(
                 () => ++Sent <= refusals ? Task.FromException(new InvalidQueryException("refused")) : Task.CompletedTask,
-                () => Task.FromResult(++Looks >= AddedAfterLooks && AddedAfterLooks > 0),
+                () => ++Looks <= UnansweredLooks
+                    ? Task.FromException<bool>(Unanswered!)
+                    : Task.FromResult(Looks >= AddedAfterLooks && AddedAfterLooks > 0),
                 () => Task.FromResult(Waits > 0 || BusyAfterReads is not { } reads || _statusReads++ < reads),
                 () =>
                 {

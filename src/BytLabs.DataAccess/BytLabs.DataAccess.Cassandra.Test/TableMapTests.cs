@@ -2,6 +2,7 @@ using BytLabs.DataAccess.Cassandra.Configuration;
 using BytLabs.DataAccess.Cassandra.Schema;
 using BytLabs.DataAccess.Cassandra.Test.Model;
 using BytLabs.DataAccess.Cassandra.TimeSeries;
+using BytLabs.Domain.TimeSeries;
 using BytLabs.Infrastructure.Exceptions;
 using FluentAssertions;
 
@@ -28,6 +29,32 @@ public class TableMapTests
         => Map(b => b.Discriminator(p => p.Sequence)).CreateTableCql("ks", CassandraFlavor.Cassandra).Should()
             .Contain("PRIMARY KEY ((device_id, channel, bucket), ts, sequence)")
             .And.Contain("CLUSTERING ORDER BY (ts DESC, sequence ASC)");
+
+    private sealed record OddKey(double Number, decimal Amount, DateTimeOffset Since);
+
+    private sealed record OddReading(OddKey SeriesKey, DateTimeOffset Timestamp, decimal Step) : ITimeSeriesPoint<OddKey>;
+
+    [Fact]
+    public void The_stored_key_is_equal_for_rows_the_server_stores_as_one_and_only_then()
+    {
+        var map = new TimeSeriesTableMap<OddReading, OddKey>(
+            new TimeSeriesOptionsBuilder<OddReading, OddKey>().Table("odd").Discriminator(p => p.Step).Build());
+        var at = new DateTimeOffset(2026, 4, 1, 10, 0, 0, TimeSpan.Zero);
+        var key = new OddKey(0.0, 1.0m, at);
+        var point = new OddReading(key, at, 1.0m);
+        object?[] Stored(OddReading p) => map.StoredKey(map.RowValues(p));
+
+        // Below the millisecond, or in another offset; and 1.0 = 1.00 inside a partition.
+        Stored(point with { Timestamp = at.AddTicks(9).ToOffset(TimeSpan.FromHours(5)) }).Should().Equal(Stored(point));
+        Stored(point with { SeriesKey = key with { Since = at.AddTicks(9) } }).Should().Equal(Stored(point));
+        Stored(point with { Step = 1.00m }).Should().Equal(Stored(point));
+
+        // A partition is told apart by its bytes, where .NET says "equal".
+        Stored(point with { SeriesKey = key with { Number = -0.0 } }).Should().NotEqual(Stored(point));
+        Stored(point with { SeriesKey = key with { Amount = 1.00m } }).Should().NotEqual(Stored(point));
+        Stored(point with { Timestamp = at.AddMilliseconds(1) }).Should().NotEqual(Stored(point));
+        Stored(point with { Step = 2m }).Should().NotEqual(Stored(point));
+    }
 
     [Fact]
     public void Point_property_matching_key_column_is_not_duplicated()

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using BytLabs.DataAccess.Cassandra.Session;
 using GuardClauses;
 
 namespace BytLabs.DataAccess.Cassandra.Schema;
@@ -42,7 +43,7 @@ internal sealed class TenantSchemaGate
     public Task EnsureAsync(string tenantId, CancellationToken ct)
     {
         GuardClause.ArgumentIsNotNull(tenantId, nameof(tenantId));
-        return _tenants.GetOrAdd(tenantId, id => new Lazy<Task>(() => CreateAsync(id))).Value.WaitAsync(ct);
+        return _tenants.GetOrAdd(tenantId, id => new Lazy<Task>(() => CreateAsync(id).ObserveError())).Value.WaitAsync(ct);
     }
 
     private async Task CreateAsync(string tenantId)

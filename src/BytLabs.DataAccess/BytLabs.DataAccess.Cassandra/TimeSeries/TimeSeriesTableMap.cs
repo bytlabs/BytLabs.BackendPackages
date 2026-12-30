@@ -137,6 +137,32 @@ public sealed class TimeSeriesTableMap<TPoint, TKey> : ITimeSeriesTableDefinitio
             .ToArray();
     }
 
+    /// <summary>The partition's part of <paramref name="rowValues"/> (see <see cref="RowValues"/>): the series key and the bucket.</summary>
+    internal object?[] PartitionValues(object?[] rowValues) => rowValues[..(_keyColumns.Count + 1)];
+
+    /// <summary>
+    /// The primary key of <paramref name="rowValues"/> (see <see cref="RowValues"/>), equal for two rows exactly when
+    /// the server stores them as one. Times count in milliseconds. A partition is told apart by its bytes, so there
+    /// 1.0 and 1.00 differ, as 0.0 and -0.0 do everywhere.
+    /// </summary>
+    internal object?[] StoredKey(object?[] rowValues)
+    {
+        var key = rowValues[..(_keyColumns.Count + (_discriminator == null ? 2 : 3))];
+        for (var i = 0; i < key.Length; i++)
+        {
+            key[i] = key[i] switch
+            {
+                DateTimeOffset time => time.ToUnixTimeMilliseconds(),
+                double number => BitConverter.DoubleToInt64Bits(number),
+                float number => BitConverter.SingleToInt32Bits(number),
+                decimal number when i < _keyColumns.Count => (number, number.Scale),
+                var other => other
+            };
+        }
+
+        return key;
+    }
+
     /// <summary>Builds a point from a row selected with every column.</summary>
     public TPoint Materialize(Row row) => _materialize(row);
 

@@ -1,3 +1,4 @@
+using BytLabs.DataAccess.Cassandra.Schema;
 using BytLabs.DataAccess.Cassandra.Session;
 using BytLabs.DataAccess.Cassandra.Tenancy;
 using BytLabs.DataAccess.Cassandra.Test.Model;
@@ -5,6 +6,7 @@ using BytLabs.DataAccess.Cassandra.TimeSeries;
 using BytLabs.Infrastructure.Exceptions;
 using FluentAssertions;
 using Microsoft.Extensions.Time.Testing;
+using Moq;
 
 namespace BytLabs.DataAccess.Cassandra.Test;
 
@@ -53,6 +55,80 @@ public class TimeSeriesWriteTests(CassandraFixture cassandra)
         var row = (await h.RowsAsync("Test", device)).Single();
         row.GetValue<DateTimeOffset>("ts").Should().Be(T0);
         row.GetValue<double>("reading").Should().Be(2, "same series and millisecond is last-write-wins");
+    }
+
+    [Theory, Trait("Category", "Cassandra")]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    // So many in between that the two would not be in one batch statement.
+    [InlineData(false, 40)]
+    [InlineData(true, 40)]
+    public async Task The_last_of_two_points_at_one_moment_in_a_batch_is_stored_whole(bool otherWayRound, int inBetween)
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "w_plain");
+        var device = Guid.NewGuid();
+        // Each has the higher value in some columns, which is what Cassandra keeps for two writes at one time.
+        SensorReading[] points =
+        [
+            new(device, "temp", T0, 9, Sequence: 1, SensorQuality.Suspect, Counter: 5),
+            new(device, "temp", T0.AddTicks(4000).ToOffset(TimeSpan.FromHours(5)), 2, Sequence: 7, SensorQuality.Good, Counter: null),
+        ];
+        if (otherWayRound)
+            Array.Reverse(points);
+        var between = Enumerable.Range(1, inBetween).Select(i => new SensorReading(device, "temp", T0.AddSeconds(i), i));
+
+        await h.Repository.AppendBatchAsync([points[0], .. between, points[1]], CancellationToken.None);
+
+        var rows = await h.RowsAsync("Test", device);
+        rows.Should().HaveCount(inBetween + 1);
+        h.Map.Materialize(rows.Single(r => r.GetValue<DateTimeOffset>("ts") == T0))
+            .Should().Be(points[1] with { Timestamp = T0 });
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task Points_at_one_moment_in_a_batch_are_kept_per_discriminator()
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "w_disc", b => b.Discriminator(p => p.Sequence));
+        var device = Guid.NewGuid();
+
+        await h.Repository.AppendBatchAsync(
+            [
+                new SensorReading(device, "temp", T0, 9, Sequence: 1), new SensorReading(device, "temp", T0, 3, Sequence: 2),
+                new SensorReading(device, "temp", T0, 1, Sequence: 1)
+            ], CancellationToken.None);
+
+        (await h.RowsAsync("Test", device)).Select(r => (r.GetValue<int>("sequence"), r.GetValue<double>("reading")))
+            .Should().BeEquivalentTo(new[] { (1, 1d), (2, 3d) });
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task An_expired_point_does_not_replace_a_live_one_at_the_same_moment()
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "w_expiry");
+        var device = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+
+        await Clocked(h, now).AppendBatchAsync(
+            [new SensorReading(device, "temp", T0, 60), new SensorReading(device, "temp", T0, -60)],
+            p => now.AddMinutes(p.Reading), CancellationToken.None);
+
+        (await h.RowsAsync("Test", device)).Single().GetValue<double>("reading").Should().Be(60);
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task The_ttl_is_counted_from_after_the_wait_for_the_schema()
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "w_expiry");
+        var device = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        SensorReading At(int minute, double hours) => new(device, "temp", T0.AddMinutes(minute), hours);
+
+        // Making the schema takes an hour, so what had half an hour left is not written.
+        await SlowSchema(h, now, TimeSpan.FromHours(1)).AppendBatchAsync([At(0, 0.5), At(1, 3)], p => now.AddHours(p.Reading), CancellationToken.None);
+        await SlowSchema(h, now, TimeSpan.FromHours(1)).AppendAsync(At(2, 0.5), now.AddHours(0.5), CancellationToken.None);
+        await SlowSchema(h, now, TimeSpan.FromHours(1)).AppendAsync(At(3, 3), now.AddHours(3), CancellationToken.None);
+
+        (await TtlsAsync(h, device)).Should().HaveCount(2).And.OnlyContain(ttl => ttl > 7140 && ttl <= 7200);
     }
 
     [Fact, Trait("Category", "Cassandra")]
@@ -253,6 +329,21 @@ public class TimeSeriesWriteTests(CassandraFixture cassandra)
     private static CassandraTimeSeriesRepository<SensorReading, SensorKey> Clocked(TimeSeriesHarness h, DateTimeOffset now)
         => new(h.Sessions, new PreparedStatementCache(h.Sessions), new CassandraKeyspaceResolver(h.Config, h.Tenants),
             h.Map, h.Map.Options, h.Config, new FakeTimeProvider(now));
+
+    /// <summary>A repository that waits <paramref name="takes"/> for its schema, on a clock of its own.</summary>
+    private static CassandraTimeSeriesRepository<SensorReading, SensorKey> SlowSchema(TimeSeriesHarness h, DateTimeOffset now, TimeSpan takes)
+    {
+        var clock = new FakeTimeProvider(now);
+        var schema = new Mock<ICassandraSchemaManager>();
+        schema.Setup(s => s.EnsureTenantSchemaAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                clock.Advance(takes);
+                return Task.CompletedTask;
+            });
+        return new(h.Sessions, new PreparedStatementCache(h.Sessions), new CassandraKeyspaceResolver(h.Config, h.Tenants),
+            h.Map, h.Map.Options, h.Config, clock, new TenantSchemaGate(schema.Object));
+    }
 
     /// <summary><c>TTL(reading)</c> of one device's rows, oldest first.</summary>
     private static async Task<List<int?>> TtlsAsync(TimeSeriesHarness h, Guid device)

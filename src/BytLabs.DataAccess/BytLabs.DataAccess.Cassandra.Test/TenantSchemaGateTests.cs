@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using BytLabs.Application.DataAccess.TimeSeries;
 using BytLabs.DataAccess.Cassandra.Configuration;
 using BytLabs.DataAccess.Cassandra.Schema;
@@ -204,5 +205,68 @@ public class TenantSchemaGateTests(CassandraFixture cassandra)
         await other;
         await gate.EnsureAsync(Tenant, CancellationToken.None);
         schema.Verify(s => s.EnsureTenantSchemaAsync(Tenant, CancellationToken.None), Times.Once);
+    }
+
+    [Fact]
+    public async Task The_later_error_of_a_creation_everyone_stopped_waiting_for_is_observed()
+    {
+        var unobserved = 0;
+        void Count(object? sender, UnobservedTaskExceptionEventArgs e)
+        {
+            if (e.Exception.InnerExceptions.Any(x => x.Message == "no schema, too late"))
+                Interlocked.Increment(ref unobserved);
+        }
+
+        TaskScheduler.UnobservedTaskException += Count;
+        try
+        {
+            await AbandonAsync();
+            for (var i = 0; i < 3; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= Count;
+        }
+
+        unobserved.Should().Be(0);
+    }
+
+    // Its own method, so nothing keeps the abandoned creation alive.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task AbandonAsync()
+    {
+        var creation = new TaskCompletionSource();
+        var schema = new Mock<ICassandraSchemaManager>();
+        schema.Setup(s => s.EnsureTenantSchemaAsync(Tenant, CancellationToken.None)).Returns(creation.Task);
+        using var cancel = new CancellationTokenSource();
+        var cancelled = new TenantSchemaGate(schema.Object).EnsureAsync(Tenant, cancel.Token);
+        await cancel.CancelAsync();
+        await FluentActions.Awaiting(() => cancelled).Should().ThrowAsync<OperationCanceledException>();
+        creation.SetException(new InvalidOperationException("no schema, too late"));
+    }
+
+    [Fact]
+    public async Task A_cancelled_read_makes_no_schema()
+    {
+        var schema = new Mock<ICassandraSchemaManager>();
+        var config = new CassandraDatabaseConfiguration { ContactPoints = ["x"], Tenants = [new() { TenantId = Tenant }] };
+        using var sessions = new CassandraSessionFactory(config);
+        var map = new TimeSeriesTableMap<SensorReading, SensorKey>(new TimeSeriesOptionsBuilder<SensorReading, SensorKey>().Table("t").Build());
+        var repository = new CassandraTimeSeriesRepository<SensorReading, SensorKey>(sessions, new PreparedStatementCache(sessions),
+            new CassandraKeyspaceResolver(config, new TestTenants(Tenant)), map, map.Options, config, schemaGate: new TenantSchemaGate(schema.Object));
+        var key = new SensorKey(Guid.NewGuid(), "temp");
+        var now = DateTimeOffset.UtcNow;
+        var cancelled = new CancellationToken(canceled: true);
+
+        var query = () => repository.QueryRangeAsync(key, new TimeSeriesQuery(now.AddDays(-1), now), cancelled);
+        var latest = () => repository.LatestAsync(key, 1, null, cancelled);
+
+        await query.Should().ThrowAsync<OperationCanceledException>();
+        await latest.Should().ThrowAsync<OperationCanceledException>();
+        schema.VerifyNoOtherCalls();
     }
 }
