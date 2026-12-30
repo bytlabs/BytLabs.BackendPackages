@@ -12,6 +12,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace BytLabs.DataAccess.Cassandra;
 
@@ -51,8 +52,9 @@ public static class ServiceCollectionExtensions
     /// with the transactional source. Registers, keyed by <paramref name="name"/>: the configuration,
     /// <see cref="CassandraSessionFactory"/> (one cluster/session per source), <see cref="PreparedStatementCache"/>,
     /// the scoped <see cref="CassandraKeyspaceResolver"/>, <see cref="ICassandraSchemaManager"/> and a no-op
-    /// unit of work; a <c>cassandra:{name}</c> health check; and, when <c>Schema.CreateIfMissing</c>
-    /// is set, a hosted service creating every configured tenant's schema at start.
+    /// unit of work; a <c>cassandra:{name}</c> health check; a hosted service that starts connecting when the
+    /// host starts, without holding the start up or failing it; and, when <c>Schema.CreateIfMissing</c> is set, a
+    /// hosted service creating every configured tenant's schema at start.
     /// </remarks>
     /// <exception cref="InfrastructureException"><c>UseTransactions</c> is true, or the tenant/keyspace configuration is invalid.</exception>
     /// <exception cref="NotSupportedException"><c>Auth.Mode</c> is <c>AwsSigV4</c>.</exception>
@@ -97,6 +99,10 @@ public static class ServiceCollectionExtensions
             failureStatus: null,
             tags: HealthCheckTags));
 
+        services.AddSingleton<IHostedService>(sp => new CassandraConnectionStarter(
+            name,
+            sp.GetRequiredKeyedService<CassandraSessionFactory>(name),
+            sp.GetRequiredService<ILogger<CassandraConnectionStarter>>()));
         if (config.Schema.CreateIfMissing)
             services.AddSingleton<IHostedService>(sp => new CassandraSchemaInitializer(sp.GetRequiredKeyedService<ICassandraSchemaManager>(name)));
 

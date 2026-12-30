@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using BytLabs.DataAccess.Cassandra.Configuration;
+using BytLabs.DataAccess.Cassandra.Schema;
 using BytLabs.DataAccess.Cassandra.Session;
 using BytLabs.DataAccess.Cassandra.Tenancy;
 using BytLabs.DataAccess.Cassandra.Test.Model;
@@ -12,7 +13,11 @@ using BytLabs.Domain.TimeSeries;
 using BytLabs.Infrastructure.Exceptions;
 using Cassandra;
 using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Testing;
 
 namespace BytLabs.DataAccess.Cassandra.Test;
 
@@ -149,6 +154,132 @@ public class SessionTests(CassandraFixture cassandra)
 
         await SucceedsWithinAsync(act, TimeSpan.FromSeconds(15));
         (await factory.GetSessionAsync(CancellationToken.None)).Should().BeSameAs(session);
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task Schema_work_waits_for_a_connect_that_takes_longer_than_the_request_timeout()
+    {
+        using var relay = Relay();
+        relay.Start();
+        var limit = TimeSpan.FromSeconds(2);
+        // Connecting takes more than four answers, so more than 3.2 s; each of them is well within the limit.
+        relay.Delay = TimeSpan.FromMilliseconds(800);
+        var config = Config(relay, c => c.RequestTimeout = limit);
+        using var factory = new CassandraSessionFactory(config);
+
+        var watch = Stopwatch.StartNew();
+        var schema = SchemaManager(config, factory).EnsureTenantSchemaAsync("Test", CancellationToken.None);
+        var read = await Record.ExceptionAsync(() => factory.ExecuteAsync(Ping(), CancellationToken.None));
+        var readTook = watch.Elapsed;
+        var connecting = !schema.IsCompleted;
+        // Only the connect is slow.
+        relay.Delay = TimeSpan.Zero;
+
+        read.Should().BeOfType<InfrastructureException>().Which.InnerException.Should().BeOfType<TimeoutException>();
+        readTook.Should().BeLessThan(limit + TimeSpan.FromSeconds(1.5));
+        connecting.Should().BeTrue();
+        await FluentActions.Awaiting(() => schema).Should().NotThrowAsync();
+    }
+
+    [Fact]
+    public async Task Schema_work_stops_waiting_at_the_connection_wait()
+    {
+        var config = UnreachableConfig();
+        config.KeyspacePrefix = "bytlabs_ts";
+        config.Tenants = [new CassandraTenantConfiguration { TenantId = "Test" }];
+        config.ConnectTimeout = TimeSpan.FromSeconds(20);
+        config.Schema.ConnectionWait = TimeSpan.FromSeconds(1);
+        using var factory = new CassandraSessionFactory(config);
+        var watch = Stopwatch.StartNew();
+
+        var act = () => SchemaManager(config, factory).ClearTenantAsync("Test", CancellationToken.None);
+
+        await act.Should().ThrowAsync<InfrastructureException>().WithMessage("Cassandra cannot be reached.");
+        // Neither the request timeout of 5 s nor the connect itself.
+        watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(4));
+    }
+
+    [Fact]
+    public async Task Schema_work_fails_with_the_cause_when_the_connect_fails()
+    {
+        // Never started, so the port is closed.
+        using var relay = new TcpRelay("127.0.0.1", 1);
+        var config = new CassandraDatabaseConfiguration
+        {
+            ContactPoints = ["127.0.0.1"],
+            Port = relay.Port,
+            KeyspacePrefix = "bytlabs_ts",
+            Tenants = [new CassandraTenantConfiguration { TenantId = "Test" }],
+            ReconnectDelay = TimeSpan.FromMinutes(5),
+            Schema = { ConnectionWait = TimeSpan.FromMinutes(5) },
+        };
+        using var factory = new CassandraSessionFactory(config);
+        var watch = Stopwatch.StartNew();
+
+        var act = () => SchemaManager(config, factory).EnsureAllTenantsAsync(CancellationToken.None);
+
+        (await act.Should().ThrowAsync<InfrastructureException>()).Which.InnerException.Should().BeOfType<NoHostAvailableException>();
+        // Again, inside the reconnect delay.
+        await act.Should().ThrowAsync<InfrastructureException>();
+        watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(30));
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task The_host_connects_when_it_starts()
+    {
+        using var relay = Relay();
+        relay.Start();
+        using var host = HostWith(Config(relay));
+
+        await host.StartAsync();
+
+        // One connection to look at the cluster, and those of the session, which come last.
+        await UntilAsync(() => relay.Open > 1);
+        await host.StopAsync();
+    }
+
+    [Fact]
+    public async Task The_host_starts_and_stops_at_once_when_the_server_cannot_be_reached()
+    {
+        var config = UnreachableConfig();
+        config.ConnectTimeout = TimeSpan.FromSeconds(30);
+        using var host = HostWith(config);
+        var watch = Stopwatch.StartNew();
+
+        await host.StartAsync();
+        await host.StopAsync();
+
+        watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task A_failed_connect_at_host_start_is_a_warning_without_the_error_itself()
+    {
+        using var relay = new TcpRelay("127.0.0.1", 1);
+        using var host = HostWith(new CassandraDatabaseConfiguration { ContactPoints = ["127.0.0.1"], Port = relay.Port });
+        var logs = host.Services.GetFakeLogCollector();
+        List<FakeLogRecord> Warnings() => logs.GetSnapshot().Where(r => r.Level == LogLevel.Warning).ToList();
+
+        await host.StartAsync();
+
+        await UntilAsync(() => Warnings().Count > 0);
+        var warning = Warnings().Should().ContainSingle().Subject;
+        warning.Message.Should().Contain("'Telemetry'").And.Contain(nameof(NoHostAvailableException));
+        warning.Exception.Should().BeNull("it can name the user and the AWS account");
+        await host.StopAsync();
+    }
+
+    [Fact]
+    public void The_warning_names_the_kinds_of_error_and_nothing_they_say()
+    {
+        var error = new InfrastructureException("Cassandra cannot be reached.", new NoHostAvailableException(new Dictionary<IPEndPoint, Exception>
+        {
+            [new IPEndPoint(IPAddress.Loopback, 1)] = new AuthenticationException("checker-at-123456789012 may not log in"),
+            [new IPEndPoint(IPAddress.Loopback, 2)] = new SocketException((int)SocketError.ConnectionRefused),
+        }));
+
+        CassandraConnectionStarter.KindsOf(error).Should().Be(
+            "Cassandra.NoHostAvailableException, Cassandra.AuthenticationException, System.Net.Sockets.SocketException (ConnectionRefused)");
     }
 
     [Fact, Trait("Category", "Cassandra")]
@@ -320,6 +451,17 @@ public class SessionTests(CassandraFixture cassandra)
         configure?.Invoke(config);
         return config;
     }
+
+    private static CassandraSchemaManager SchemaManager(CassandraDatabaseConfiguration config, CassandraSessionFactory sessions)
+        => new(config, new CassandraKeyspaceResolver(config, null), sessions, []);
+
+    private static IHost HostWith(CassandraDatabaseConfiguration config) => new HostBuilder()
+        .ConfigureServices(services =>
+        {
+            services.AddFakeLogging();
+            services.AddDataAccess().AddCassandra("Telemetry", config);
+        })
+        .Build();
 
     private static IStatement Ping() => new SimpleStatement("SELECT now() FROM system.local").SetIdempotence(true);
 
@@ -586,5 +728,6 @@ public class SessionFactoryConfigTests
         config.ConnectTimeout.Should().Be(TimeSpan.FromSeconds(2));
         config.RequestTimeout.Should().Be(TimeSpan.FromSeconds(5));
         config.ReconnectDelay.Should().Be(TimeSpan.FromSeconds(10));
+        config.Schema.ConnectionWait.Should().Be(TimeSpan.FromSeconds(30));
     }
 }

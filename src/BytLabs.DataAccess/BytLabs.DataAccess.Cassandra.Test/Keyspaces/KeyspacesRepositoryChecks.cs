@@ -46,14 +46,23 @@ public sealed class KeyspacesRepositoryFixture : IAsyncLifetime
 
     private CassandraSessionFactory Sessions => _sessions ??= new CassandraSessionFactory(Config);
 
-    /// <summary>Set by <see cref="EnsureSchemaAsync"/>.</summary>
+    /// <summary>Set by <see cref="ConnectAsync"/>.</summary>
     public ISession Session { get; private set; } = null!;
+
+    /// <summary>Connects, the first time only, and prints how long that took. Waits as long as schema work does.</summary>
+    public async Task ConnectAsync(ITestOutputHelper output)
+    {
+        if (Session != null)
+            return;
+
+        var watch = Stopwatch.StartNew();
+        Session = await Sessions.GetSessionForSchemaAsync(CancellationToken.None);
+        output.WriteLine(Mask($"First connection: {watch.Elapsed.TotalSeconds:F1} s"));
+    }
 
     /// <summary>Makes the tenant's keyspace and <paramref name="tables"/> through the schema manager.</summary>
     public async Task EnsureSchemaAsync(params ITimeSeriesTableDefinition[] tables)
     {
-        // Connected first: when the sign-in fails, there is no keyspace for the cleanup to drop.
-        Session = await Sessions.GetSessionAsync(CancellationToken.None);
         _keyspaceRequested = true;
         await Manager(tables).EnsureTenantSchemaAsync(Tenant, CancellationToken.None);
     }
@@ -286,6 +295,8 @@ public sealed class KeyspacesRepositoryChecks(KeyspacesRepositoryFixture keyspac
     {
         try
         {
+            // Connected first: when the sign-in fails, there is no keyspace for the cleanup to drop.
+            await keyspaces.ConnectAsync(output);
             await check();
         }
         catch (Exception e)

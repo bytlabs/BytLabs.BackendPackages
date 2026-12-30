@@ -69,7 +69,8 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
         {
             _sessions = new CassandraSessionFactory(_settings.ToConfig("bytlabs_check"));
             // Connected first: when the sign-in fails, there is no keyspace for the cleanup to drop.
-            Session = await _sessions.GetSessionAsync(CancellationToken.None);
+            // The first connection can take longer than a request may.
+            Session = await _sessions.GetSessionForSchemaAsync(CancellationToken.None);
             var watch = Stopwatch.StartNew();
             _keyspaceRequested = true;
             await SchemaAsync($"CREATE KEYSPACE IF NOT EXISTS {Keyspace} WITH replication = {{'class':'SingleRegionStrategy'}}");

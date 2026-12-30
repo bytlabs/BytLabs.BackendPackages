@@ -18,6 +18,8 @@ namespace BytLabs.DataAccess.Cassandra.Schema;
 /// removing the keyspace itself is <c>DROP KEYSPACE</c>, and there is deliberately no API for that.
 /// <see cref="GenerateCql"/> only creates: it gives no <c>ALTER TABLE</c> for the columns a type has gained,
 /// and on Keyspaces it does not switch TTL on for a table that already exists without it.
+/// Everything but <see cref="GenerateCql"/> waits up to <c>Schema.ConnectionWait</c> for the source's connection; when
+/// connecting fails, it throws at once.
 /// </remarks>
 public interface ICassandraSchemaManager
 {
@@ -101,14 +103,14 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
     public async Task EnsureTenantSchemaAsync(string tenantId, CancellationToken ct)
     {
         var keyspace = _keyspaces.ResolveFor(tenantId);
-        await EnsureSchemaAsync(await _sessions.GetSessionAsync(ct), keyspace, ct);
+        await EnsureSchemaAsync(await _sessions.GetSessionForSchemaAsync(ct), keyspace, ct);
     }
 
     /// <inheritdoc />
     public async Task ClearTenantAsync(string tenantId, CancellationToken ct)
     {
         var keyspace = _keyspaces.ResolveFor(tenantId);
-        var session = await _sessions.GetSessionAsync(ct);
+        var session = await _sessions.GetSessionForSchemaAsync(ct);
         await EnsureSchemaAsync(session, keyspace, ct);
 
         // Two point types can share a table.

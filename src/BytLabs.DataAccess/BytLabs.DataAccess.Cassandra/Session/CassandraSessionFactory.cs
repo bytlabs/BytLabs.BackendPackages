@@ -15,8 +15,9 @@ namespace BytLabs.DataAccess.Cassandra.Session;
 /// </summary>
 /// <remarks>
 /// Nothing here holds a thread while Cassandra is slow or away: callers share one connect in the
-/// background, and wait for it and for their request at most <c>RequestTimeout</c>. Once connected, the
-/// driver replaces lost connections by itself, at most <c>ReconnectDelay</c> apart.
+/// background, and wait for it and for their request at most <c>RequestTimeout</c>. Schema work waits up to
+/// <c>Schema.ConnectionWait</c> for the connect. Once connected, the driver replaces lost connections by itself,
+/// at most <c>ReconnectDelay</c> apart.
 /// </remarks>
 public sealed class CassandraSessionFactory : IDisposable
 {
@@ -29,7 +30,7 @@ public sealed class CassandraSessionFactory : IDisposable
 
     /// <summary>
     /// Initializes the factory. Nothing connects until <see cref="GetSessionAsync(CancellationToken)"/> or
-    /// <see cref="ExecuteAsync(IStatement,CancellationToken)"/> is first called.
+    /// <see cref="ExecuteAsync(IStatement,CancellationToken)"/> is first called, or the host starts.
     /// </summary>
     /// <exception cref="NotSupportedException"><c>Auth.Mode</c> is <c>AwsSigV4</c>.</exception>
     /// <exception cref="InfrastructureException">The configuration cannot work (no contact points, bad consistency name, a time limit that is not positive, <c>MaxRowsPerDelete</c> below 1).</exception>
@@ -47,6 +48,7 @@ public sealed class CassandraSessionFactory : IDisposable
         EnsureTimeLimit(config.ConnectTimeout, nameof(config.ConnectTimeout));
         EnsureTimeLimit(config.RequestTimeout, nameof(config.RequestTimeout));
         EnsureTimeLimit(config.ReconnectDelay, nameof(config.ReconnectDelay));
+        EnsureTimeLimit(config.Schema.ConnectionWait, $"{nameof(config.Schema)}.{nameof(config.Schema.ConnectionWait)}");
         EnsureTimeLimit(config.Schema.ActivePollTimeout, $"{nameof(config.Schema)}.{nameof(config.Schema.ActivePollTimeout)}");
 
         if (config.MaxRowsPerDelete < 1)
@@ -61,7 +63,7 @@ public sealed class CassandraSessionFactory : IDisposable
     public ConsistencyLevel Consistency { get; }
 
     /// <summary>
-    /// Returns the source's session, connecting on first use. Callers at the same time share one connect, which
+    /// Returns the source's session, connecting when nothing has yet. Callers at the same time share one connect, which
     /// goes on when a caller stops waiting. After a failed connect, calls fail at once for <c>ReconnectDelay</c>;
     /// the next one then starts a new connect.
     /// </summary>
@@ -87,6 +89,13 @@ public sealed class CassandraSessionFactory : IDisposable
 
     /// <summary>The deadline of a call that starts now.</summary>
     internal Deadline StartRequest() => Deadline.After(_config.RequestTimeout);
+
+    /// <summary>
+    /// As <see cref="GetSessionAsync(CancellationToken)"/>, for schema work: waits up to <c>Schema.ConnectionWait</c>,
+    /// not <c>RequestTimeout</c>. A connect that fails, or failed just before, surfaces at once.
+    /// </summary>
+    internal Task<ISession> GetSessionForSchemaAsync(CancellationToken ct)
+        => GetSessionAsync(Deadline.After(_config.Schema.ConnectionWait), ct);
 
     /// <summary>As <see cref="GetSessionAsync(CancellationToken)"/>, as one step of a call with a deadline.</summary>
     internal async Task<ISession> GetSessionAsync(Deadline deadline, CancellationToken ct)
@@ -138,7 +147,8 @@ public sealed class CassandraSessionFactory : IDisposable
         cluster?.Dispose();
     }
 
-    private Task<ISession> SharedConnect()
+    /// <summary>The connect every caller shares, started when there is none; it has no time limit of its own.</summary>
+    internal Task<ISession> SharedConnect()
     {
         lock (_gate)
         {

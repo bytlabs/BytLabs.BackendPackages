@@ -154,8 +154,11 @@ public class MixedSourceTests(CassandraFixture cassandra) : IDisposable
     [InlineData("ReconnectDelay", "-00:00:01")]
     [InlineData("Schema:ActivePollTimeout", "00:00:00")]
     [InlineData("Schema:ActivePollTimeout", "-00:00:01")]
+    [InlineData("Schema:ConnectionWait", "00:00:00")]
+    [InlineData("Schema:ConnectionWait", "-00:00:01")]
     // More milliseconds than the driver can count.
     [InlineData("RequestTimeout", "25.00:00:00")]
+    [InlineData("Schema:ConnectionWait", "25.00:00:00")]
     public void AddCassandra_with_a_time_limit_that_cannot_work_fails_at_registration(string setting, string value)
     {
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -183,14 +186,19 @@ public class MixedSourceTests(CassandraFixture cassandra) : IDisposable
                 .WithTimeSeries<BadReading, SensorKey>(t => t.Table("bad")))
             .Should().Throw<InfrastructureException>().WithMessage("*Samples*");
 
-    [Fact, Trait("Category", "Cassandra")]
-    public async Task CreateIfMissing_creates_schema_on_host_start()
+    [Theory, Trait("Category", "Cassandra")]
+    [InlineData("bytlabs_host", false)]
+    // The service that starts the connect comes after the one that needs it.
+    [InlineData("bytlabs_hostrev", true)]
+    public async Task CreateIfMissing_creates_schema_on_host_start(string prefix, bool reversed)
     {
-        var configuration = Configuration("bytlabs_host", createIfMissing: true);
+        var configuration = Configuration(prefix, createIfMissing: true);
         using var host = new HostBuilder()
             .ConfigureServices(services =>
             {
-                foreach (var d in Services(configuration))
+                var all = Services(configuration);
+                var hosted = all.Where(d => d.ServiceType == typeof(IHostedService));
+                foreach (var d in all.Where(d => d.ServiceType != typeof(IHostedService)).Concat(reversed ? hosted.Reverse() : hosted))
                     services.Add(d);
             })
             .Build();
@@ -200,7 +208,7 @@ public class MixedSourceTests(CassandraFixture cassandra) : IDisposable
         {
             var sessions = host.Services.GetRequiredKeyedService<Session.CassandraSessionFactory>("Telemetry");
             var rows = await sessions.ExecuteAsync(new SimpleStatement(
-                "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?", "bytlabs_host_test"), CancellationToken.None);
+                "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?", $"{prefix}_test"), CancellationToken.None);
             rows.Select(r => r.GetValue<string>("table_name")).Should().Contain("sensor_readings");
         }
         finally

@@ -92,8 +92,8 @@ public class CassandraDatabaseConfiguration : DatabaseConfiguration
     /// The most time one request may take: one append, one batch of <c>AppendBatchAsync</c>, one partition read of
     /// <c>QueryRangeAsync</c> or <c>LatestAsync</c>. It covers the wait for a connection, preparing, the request
     /// and new tries when the server is busy. A call that sends many requests can take longer: its cancellation
-    /// token limits the whole call. Schema statements use
-    /// <see cref="CassandraSchemaConfiguration.ActivePollTimeout"/> instead. Default 5 s.
+    /// token limits the whole call. Schema work waits <see cref="CassandraSchemaConfiguration.ConnectionWait"/> for a
+    /// connection and <see cref="CassandraSchemaConfiguration.ActivePollTimeout"/> for a statement instead. Default 5 s.
     /// </summary>
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -176,6 +176,14 @@ public class CassandraSchemaConfiguration
 
     /// <summary>Replication factor of keyspaces created on Apache Cassandra (SimpleStrategy).</summary>
     public int ReplicationFactor { get; set; } = 1;
+
+    /// <summary>
+    /// How long schema work waits for the source's connection, in place of
+    /// <see cref="CassandraDatabaseConfiguration.RequestTimeout"/>: it is often the first to need one, and the
+    /// first connection to Amazon Keyspaces can take longer than that. A connect that fails ends the wait at once.
+    /// Default 30 s.
+    /// </summary>
+    public TimeSpan ConnectionWait { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// How long to wait for a schema statement to be answered, for Keyspaces to take it when it is busy, and
