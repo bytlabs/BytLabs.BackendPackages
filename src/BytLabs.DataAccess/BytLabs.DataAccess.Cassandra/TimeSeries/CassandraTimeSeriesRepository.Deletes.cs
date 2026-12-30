@@ -12,7 +12,9 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
     /// reading their times first: Amazon Keyspaces refuses a range delete of more than 1,000 rows. A bucket
     /// without rows costs one read. <c>RequestTimeout</c> holds for each statement, not for the call; use
     /// <paramref name="ct"/> to limit the whole call. Keyspaces deletes a range in the background, so deleted rows
-    /// can still be read for a moment.
+    /// can still be read for a moment. With a discriminator, more rows in one millisecond than Keyspaces takes in
+    /// one delete (1,000, the default <c>MaxRowsPerDelete</c>) cannot be deleted there: the call throws, with the
+    /// earlier rows of the window already gone.
     /// </remarks>
     /// <exception cref="ArgumentException"><paramref name="from"/> is not before <paramref name="to"/>.</exception>
     public async Task DeleteRangeAsync(TKey key, DateTimeOffset from, DateTimeOffset to, CancellationToken ct)

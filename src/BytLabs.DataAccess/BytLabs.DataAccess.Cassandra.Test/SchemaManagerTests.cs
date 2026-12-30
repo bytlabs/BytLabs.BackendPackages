@@ -154,6 +154,95 @@ public class SchemaManagerTests(CassandraFixture cassandra)
         reads.Should().Be(statuses.Length);
     }
 
+    [Fact]
+    public async Task A_refused_create_of_a_table_that_is_on_its_way_is_not_an_error()
+    {
+        string?[] statuses = [null, null, "CREATING", "ACTIVE"];
+        var reads = 0;
+        var creates = 0;
+
+        await CassandraSchemaManager.CreateUntilActiveAsync(
+            () => Task.FromResult(statuses[reads++]),
+            () => ++creates > 1 ? Task.FromException(new InvalidQueryException("some text")) : Task.CompletedTask,
+            "t", TimeSpan.FromMinutes(1), TimeSpan.Zero, CancellationToken.None);
+
+        reads.Should().Be(4);
+        creates.Should().Be(2);
+    }
+
+    [Theory]
+    // The first CREATE itself, at once; one sent again, when the table is still missing at the time limit.
+    [InlineData(1, 1)]
+    [InlineData(2, 2)]
+    public async Task A_refused_create_of_a_table_that_stays_missing_surfaces(int refusedFrom, int sent)
+    {
+        var creates = 0;
+
+        var act = () => CassandraSchemaManager.CreateUntilActiveAsync(
+            () => Task.FromResult<string?>(null),
+            () => ++creates >= refusedFrom ? Task.FromException(new InvalidQueryException("some text")) : Task.CompletedTask,
+            "t", TimeSpan.FromMilliseconds(30), TimeSpan.FromMilliseconds(50), CancellationToken.None);
+
+        await act.Should().ThrowAsync<InvalidQueryException>().WithMessage("some text");
+        creates.Should().Be(sent);
+    }
+
+    [Fact]
+    public async Task A_clear_cancelled_after_the_drop_was_sent_still_creates_the_table()
+    {
+        using var cancel = new CancellationTokenSource();
+        var sent = new List<string>();
+        var session = new Mock<ISession>();
+        session.Setup(s => s.ExecuteAsync(It.IsAny<IStatement>())).Returns((IStatement statement) =>
+        {
+            var cql = ((SimpleStatement)statement).QueryString;
+            sent.Add(cql);
+            if (cql.StartsWith("DROP", StringComparison.Ordinal))
+                cancel.Cancel();
+            // No rows: the table is not listed.
+            return Task.FromResult(new RowSet());
+        });
+        var config = new CassandraDatabaseConfiguration
+        {
+            Flavor = CassandraFlavor.Keyspaces, ContactPoints = ["x"], Schema = { ActivePollTimeout = TimeSpan.FromMilliseconds(500) }
+        };
+        using var sessions = new CassandraSessionFactory(config);
+        var table = SensorTable();
+        var manager = new CassandraSchemaManager(config, new CassandraKeyspaceResolver(config, null), sessions, [table]);
+
+        var act = () => manager.RecreateTableAsync(session.Object, "tenant_a", table, cancel.Token);
+
+        // Not cancelled: it waits for the table, which this server never lists.
+        await act.Should().ThrowAsync<InfrastructureException>().WithMessage("*did not become ACTIVE*");
+        sent.Should().Contain(cql => cql.StartsWith("CREATE TABLE", StringComparison.Ordinal));
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task Clear_keeps_both_types_of_a_shared_table_working()
+    {
+        using var h = new Schema(cassandra, "bytlabs_clearshared");
+        var first = Table<GrowingReading, SensorKey>();
+        var second = Table<GrownReading, SensorKey>();
+        var manager = h.Manager(first, second);
+        await manager.EnsureTenantSchemaAsync("Test", CancellationToken.None);
+        var one = h.Repository(first);
+        var two = h.Repository(second);
+        var key = new SensorKey(Guid.NewGuid(), "temp");
+        var at = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 60);
+        await one.AppendAsync(new GrowingReading(key.DeviceId, key.Channel, at, 1), CancellationToken.None);
+        await two.AppendAsync(new GrownReading(key.DeviceId, key.Channel, at.AddSeconds(1), 2, 7), CancellationToken.None);
+
+        await manager.ClearTenantAsync("Test", CancellationToken.None);
+
+        (await two.LatestAsync(key, 10, at, CancellationToken.None)).Should().BeEmpty();
+        var plain = new GrowingReading(key.DeviceId, key.Channel, at.AddSeconds(2), 3);
+        var levelled = new GrownReading(key.DeviceId, key.Channel, at.AddSeconds(3), 4, 8);
+        await one.AppendAsync(plain, CancellationToken.None);
+        await two.AppendAsync(levelled, CancellationToken.None);
+        (await one.LatestAsync(key, 10, at, CancellationToken.None)).Should().Contain(plain).And.HaveCount(2);
+        (await two.LatestAsync(key, 10, at, CancellationToken.None)).Should().Contain(levelled).And.HaveCount(2);
+    }
+
     [Fact, Trait("Category", "Cassandra")]
     public async Task A_missing_column_is_added()
     {

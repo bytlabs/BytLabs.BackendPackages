@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using BytLabs.DataAccess.Cassandra.Configuration;
 using BytLabs.DataAccess.Cassandra.Session;
 using BytLabs.DataAccess.Cassandra.Tenancy;
@@ -44,9 +45,11 @@ public interface ICassandraSchemaManager
     /// truncates each table. Amazon Keyspaces has no truncate: each table is dropped and created again as this
     /// source defines it, so settings changed by hand on it (capacity mode, point-in-time recovery, tags) and columns
     /// the point type no longer has are lost, and reads and writes of the tenant fail until it is back. Stop the
-    /// tenant's writes first: a row written while this runs may or may not survive. When it fails or is cancelled,
-    /// some tables may already be empty, or one missing; calling it again, or
-    /// <see cref="EnsureTenantSchemaAsync"/>, puts that right.
+    /// tenant's writes first: a row written while this runs may or may not survive. <paramref name="ct"/> is
+    /// honoured between tables only: once a table's drop is sent, the call goes on until that table is back, for at
+    /// most <c>ActivePollTimeout</c> per step. When it fails or is cancelled, some tables may already be empty, and
+    /// after a failure one may be missing; calling it again, or <see cref="EnsureTenantSchemaAsync"/>, puts that
+    /// right.
     /// </remarks>
     /// <exception cref="InfrastructureException">The tenant may not use this source (nothing is deleted), or as for
     /// <see cref="EnsureTenantSchemaAsync"/>.</exception>
@@ -119,8 +122,9 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
             }
 
             await RecreateTableAsync(session, keyspace, sameTable.First(), ct);
+            // Part of making the table again, so not cancelled either.
             foreach (var other in sameTable.Skip(1))
-                await AddMissingColumnsAsync(session, keyspace, other, ct);
+                await AddMissingColumnsAsync(session, keyspace, other, CancellationToken.None);
         }
     }
 
@@ -167,7 +171,7 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
     /// <summary>
     /// Creates an Amazon Keyspaces table and waits until it is ACTIVE. One that is still being dropped, as after a
     /// <see cref="ClearTenantAsync"/> that stopped halfway, is waited out first; one that goes missing while it is
-    /// waited for is created again.
+    /// waited for is created again (see <see cref="WaitUntilActiveAsync"/>).
     /// </summary>
     /// <param name="readStatus">The table's status, <c>null</c> when it is not listed.</param>
     /// <param name="create">Sends <c>CREATE TABLE IF NOT EXISTS</c>.</param>
@@ -178,8 +182,6 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
     internal static async Task CreateUntilActiveAsync(Func<Task<string?>> readStatus, Func<Task> create, string table,
         TimeSpan limit, TimeSpan pollInterval, CancellationToken ct)
     {
-        static bool Is(string? status, string expected) => string.Equals(status, expected, StringComparison.OrdinalIgnoreCase);
-
         await WaitAsync(async () =>
         {
             var status = await readStatus();
@@ -187,36 +189,78 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
         }, $"Amazon Keyspaces table {table} was not dropped", limit, pollInterval, ct);
 
         await create();
-        await WaitAsync(async () =>
+        await WaitUntilActiveAsync(readStatus, create, table, limit, pollInterval, ct);
+    }
+
+    /// <summary>
+    /// Waits until a table whose <c>CREATE</c> was taken is ACTIVE, sending it again while the table is gone. Sent
+    /// again, it can be refused because the table is on its way after all, so a refusal is not judged by its text:
+    /// it surfaces only when the table is still gone at the time limit.
+    /// </summary>
+    private static async Task WaitUntilActiveAsync(Func<Task<string?>> readStatus, Func<Task> create, string table,
+        TimeSpan limit, TimeSpan pollInterval, CancellationToken ct)
+    {
+        var deadline = DateTimeOffset.UtcNow + limit;
+        InvalidQueryException? refused = null;
+        while (true)
         {
             var status = await readStatus();
-            if (status == null || Is(status, "DELETED"))
-                await create();
-            return (IsActive(status), status ?? "missing");
-        }, $"Amazon Keyspaces table {table} did not become ACTIVE", limit, pollInterval, ct);
+            if (IsActive(status))
+                return;
+            if (DateTimeOffset.UtcNow >= deadline)
+            {
+                if (IsGone(status) && refused != null)
+                    ExceptionDispatchInfo.Throw(refused);
+                throw new InfrastructureException(
+                    $"Amazon Keyspaces table {table} did not become ACTIVE within {limit} (last status: {status ?? "missing"}).");
+            }
+
+            if (IsGone(status))
+            {
+                try
+                {
+                    await create();
+                }
+                catch (InvalidQueryException e)
+                {
+                    refused = e;
+                }
+            }
+
+            await Task.Delay(pollInterval, ct);
+        }
     }
 
     // Amazon Keyspaces has no TRUNCATE. The gate is held from the drop to the create, so that no other schema
     // statement of this source comes between them; nothing called while it is held may take it again.
-    private async Task RecreateTableAsync(ISession session, string keyspace, ITimeSeriesTableDefinition table, CancellationToken ct)
+    // The token ends the wait for the gate only. A drop that was sent goes on at the server, and the table can
+    // still be listed as ACTIVE for a moment, so stopping there would let the next call take it for a ready one.
+    internal async Task RecreateTableAsync(ISession session, string keyspace, ITimeSeriesTableDefinition table, CancellationToken ct)
     {
+        var name = $"{keyspace}.{table.Table}";
+        var create = table.CreateTableCql(keyspace, _config.Flavor);
+        var none = CancellationToken.None;
+        Task<string?> ReadStatusAsync() => ReadTableStatusAsync(session, keyspace, table.Table, none);
+
         await _schemaGate.WaitAsync(ct);
         try
         {
-            await SendAsync(session, $"DROP TABLE IF EXISTS {keyspace}.{table.Table}", ct);
+            ct.ThrowIfCancellationRequested();
+            await SendAsync(session, $"DROP TABLE IF EXISTS {name}", none);
             await WaitAsync(async () =>
             {
-                var status = await ReadTableStatusAsync(session, keyspace, table.Table, ct);
-                return (status == null, status!);
-            }, $"Amazon Keyspaces table {keyspace}.{table.Table} was not dropped", ct);
-            await SendAsync(session, table.CreateTableCql(keyspace, _config.Flavor), ct);
+                var status = await ReadStatusAsync();
+                return (IsGone(status), status!);
+            }, $"Amazon Keyspaces table {name} was not dropped", none);
+            await SendAsync(session, create, none);
         }
         finally
         {
             _schemaGate.Release();
         }
 
-        await WaitForTableAsync(session, keyspace, table.Table, ct);
+        await WaitUntilActiveAsync(ReadStatusAsync, () => SchemaAsync(session, create, none), name,
+            _config.Schema.ActivePollTimeout, PollInterval, none);
     }
 
     /// <summary>
@@ -414,7 +458,12 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
         return rows.FirstOrDefault()?.GetValue<string>("status");
     }
 
-    private static bool IsActive(string? status) => string.Equals(status, "ACTIVE", StringComparison.OrdinalIgnoreCase);
+    private static bool IsActive(string? status) => Is(status, "ACTIVE");
+
+    // Not listed, or listed as dropped. One still being dropped is not gone.
+    private static bool IsGone(string? status) => status == null || Is(status, "DELETED");
+
+    private static bool Is(string? status, string expected) => string.Equals(status, expected, StringComparison.OrdinalIgnoreCase);
 
     // A table can read ACTIVE before an added column can be used.
     private Task WaitForColumnAsync(ISession session, string keyspace, string table, string column, CancellationToken ct)

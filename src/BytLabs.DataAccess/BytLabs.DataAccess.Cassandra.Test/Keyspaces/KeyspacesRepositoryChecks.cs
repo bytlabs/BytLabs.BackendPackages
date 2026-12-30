@@ -220,34 +220,46 @@ public sealed class KeyspacesRepositoryChecks(KeyspacesRepositoryFixture keyspac
         }
 
         output.WriteLine($"{left.Count} rows left after {watch.Elapsed.TotalSeconds:F1} s");
-        left.Should().Equal(points.Where((_, i) => i is < 100 or >= 2300).Select(p => p.Timestamp));
+        var expected = points.Where((_, i) => i is < 100 or >= 2300).Select(p => p.Timestamp).ToList();
+        left.Should().Equal(expected);
+
+        // Nothing more goes while the background delete settles.
+        await Task.Delay(TimeSpan.FromSeconds(10));
+        (await ReadAsync()).Should().Equal(expected);
     });
 
     [KeyspacesFact]
     public Task Clear_a_tenant_through_the_package() => Guarded(async () =>
     {
-        // Only this check's table is registered with the manager that clears.
+        // Only this check's table is registered with the manager that clears, by two types that share it.
         var table = Table<GrowingReading>("t_clear");
-        await keyspaces.EnsureSchemaAsync(table);
+        var levels = Table<GrownReading>("t_clear");
+        await keyspaces.EnsureSchemaAsync(table, levels);
         var repository = keyspaces.Repository(table);
+        var levelled = keyspaces.Repository(levels);
 
         var key = new SensorKey(Guid.NewGuid(), "temp");
         var at = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 60);
         Task<IReadOnlyList<GrowingReading>> ReadAsync() => repository.LatestAsync(key, 10, at, CancellationToken.None);
 
         await repository.AppendAsync(new GrowingReading(key.DeviceId, key.Channel, at, 1), CancellationToken.None);
-        (await ReadAsync()).Should().ContainSingle();
+        await levelled.AppendAsync(new GrownReading(key.DeviceId, key.Channel, at.AddSeconds(-1), 1, 7), CancellationToken.None);
+        (await ReadAsync()).Should().HaveCount(2);
 
         var watch = Stopwatch.StartNew();
-        await keyspaces.ClearAsync(table);
+        await keyspaces.ClearAsync(table, levels);
         output.WriteLine($"Cleared in {watch.Elapsed.TotalSeconds:F1} s");
 
         (await ReadAsync()).Should().BeEmpty();
 
-        // The same repository, with the statements it prepared before the table was made again.
+        // The same repositories, with the statements they prepared before the table was made again.
         var after = new GrowingReading(key.DeviceId, key.Channel, at.AddSeconds(1), 2);
         await repository.AppendAsync(after, CancellationToken.None);
         (await ReadAsync()).Should().Equal(after);
+        var afterLevelled = new GrownReading(key.DeviceId, key.Channel, at.AddSeconds(2), 3, 8);
+        await levelled.AppendAsync(afterLevelled, CancellationToken.None);
+        (await levelled.LatestAsync(key, 10, at, CancellationToken.None))
+            .Should().Contain(afterLevelled).And.HaveCount(2);
         await TtlShouldBeOnAsync("t_clear", at);
     });
 
