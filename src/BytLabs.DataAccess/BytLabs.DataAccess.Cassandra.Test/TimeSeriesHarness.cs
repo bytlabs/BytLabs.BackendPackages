@@ -13,11 +13,12 @@ namespace BytLabs.DataAccess.Cassandra.Test;
 /// </summary>
 public sealed class TimeSeriesHarness : IDisposable
 {
-    private TimeSeriesHarness(CassandraDatabaseConfiguration config, CassandraSessionFactory sessions, TestTenants tenants,
+    private TimeSeriesHarness(CassandraDatabaseConfiguration config, CassandraSessionFactory sessions, ISession session, TestTenants tenants,
         TimeSeriesTableMap<SensorReading, SensorKey> map, CassandraTimeSeriesRepository<SensorReading, SensorKey> repository)
     {
         Config = config;
         Sessions = sessions;
+        Session = session;
         Tenants = tenants;
         Map = map;
         Repository = repository;
@@ -28,18 +29,26 @@ public sealed class TimeSeriesHarness : IDisposable
     public TestTenants Tenants { get; }
     public TimeSeriesTableMap<SensorReading, SensorKey> Map { get; }
     public CassandraTimeSeriesRepository<SensorReading, SensorKey> Repository { get; }
-    public ISession Session => Sessions.GetSession();
+    public ISession Session { get; }
 
     public string KeyspaceOf(string tenant) => new CassandraKeyspaceResolver(Config, null).ResolveFor(tenant);
 
-    public static async Task<TimeSeriesHarness> CreateAsync(
+    /// <summary>A repository over the same table with another session.</summary>
+    public CassandraTimeSeriesRepository<SensorReading, SensorKey> RepositoryOver(CassandraSessionFactory sessions)
+        => new(sessions, new PreparedStatementCache(sessions), new CassandraKeyspaceResolver(Config, Tenants), Map, Map.Options, Config);
+
+    public static Task<TimeSeriesHarness> CreateAsync(
         CassandraFixture cassandra,
         string table,
         Action<TimeSeriesOptionsBuilder<SensorReading, SensorKey>>? configure = null,
         params string[] tenants)
+        => CreateAsync(cassandra.Config("bytlabs_ts", tenants.Length == 0 ? ["Test"] : tenants), table, configure);
+
+    public static async Task<TimeSeriesHarness> CreateAsync(
+        CassandraDatabaseConfiguration config,
+        string table,
+        Action<TimeSeriesOptionsBuilder<SensorReading, SensorKey>>? configure = null)
     {
-        tenants = tenants.Length == 0 ? ["Test"] : tenants;
-        var config = cassandra.Config("bytlabs_ts", tenants);
         var builder = new TimeSeriesOptionsBuilder<SensorReading, SensorKey>().Table(table);
         configure?.Invoke(builder);
         var options = builder.Build();
@@ -47,10 +56,10 @@ public sealed class TimeSeriesHarness : IDisposable
         var sessions = new CassandraSessionFactory(config);
         await new CassandraSchemaManager(config, new CassandraKeyspaceResolver(config, null), sessions, [map]).EnsureAllTenantsAsync(CancellationToken.None);
 
-        var current = new TestTenants(tenants[0]);
+        var current = new TestTenants(config.Tenants[0].TenantId);
         var repository = new CassandraTimeSeriesRepository<SensorReading, SensorKey>(
             sessions, new PreparedStatementCache(sessions), new CassandraKeyspaceResolver(config, current), map, options, config);
-        return new TimeSeriesHarness(config, sessions, current, map, repository);
+        return new TimeSeriesHarness(config, sessions, await sessions.GetSessionAsync(CancellationToken.None), current, map, repository);
     }
 
     /// <summary>Raw rows of one device in one tenant's table (test-only ALLOW FILTERING).</summary>

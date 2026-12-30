@@ -145,6 +145,29 @@ public class MixedSourceTests(CassandraFixture cassandra) : IDisposable
                 .AddCassandra("Telemetry", new CassandraDatabaseConfiguration { ContactPoints = ["x"], AllowUnlistedTenants = true }))
             .Should().Throw<InfrastructureException>().WithMessage("*KeyspacePrefix*AllowUnlistedTenants*");
 
+    [Theory]
+    [InlineData("ConnectTimeout", "00:00:00")]
+    [InlineData("ConnectTimeout", "-00:00:01")]
+    [InlineData("RequestTimeout", "00:00:00")]
+    [InlineData("RequestTimeout", "-00:00:01")]
+    [InlineData("ReconnectDelay", "00:00:00")]
+    [InlineData("ReconnectDelay", "-00:00:01")]
+    [InlineData("Schema:ActivePollTimeout", "00:00:00")]
+    [InlineData("Schema:ActivePollTimeout", "-00:00:01")]
+    // More milliseconds than the driver can count.
+    [InlineData("RequestTimeout", "25.00:00:00")]
+    public void AddCassandra_with_a_time_limit_that_cannot_work_fails_at_registration(string setting, string value)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["DataSources:Telemetry:ContactPoints:0"] = "x",
+            [$"DataSources:Telemetry:{setting}"] = value,
+        }).Build();
+
+        FluentActions.Invoking(() => new ServiceCollection().AddDataAccess(configuration).AddCassandra("Telemetry"))
+            .Should().Throw<InfrastructureException>().WithMessage($"*{setting.Replace(':', '.')}*");
+    }
+
     [Fact]
     public void WithTimeSeries_twice_for_same_point_throws()
         => FluentActions.Invoking(() => new ServiceCollection().AddDataAccess()
@@ -175,9 +198,9 @@ public class MixedSourceTests(CassandraFixture cassandra) : IDisposable
         await host.StartAsync();
         try
         {
-            var session = host.Services.GetRequiredKeyedService<Session.CassandraSessionFactory>("Telemetry").GetSession();
-            var rows = await session.ExecuteAsync(new SimpleStatement(
-                "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?", "bytlabs_host_test"));
+            var sessions = host.Services.GetRequiredKeyedService<Session.CassandraSessionFactory>("Telemetry");
+            var rows = await sessions.ExecuteAsync(new SimpleStatement(
+                "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?", "bytlabs_host_test"), CancellationToken.None);
             rows.Select(r => r.GetValue<string>("table_name")).Should().Contain("sensor_readings");
         }
         finally

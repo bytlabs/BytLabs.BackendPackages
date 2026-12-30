@@ -81,7 +81,7 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
     public async Task EnsureTenantSchemaAsync(string tenantId, CancellationToken ct)
     {
         var keyspace = _keyspaces.ResolveFor(tenantId);
-        var session = _sessions.GetSession();
+        var session = await _sessions.GetSessionAsync(ct);
 
         await SchemaAsync(session, KeyspaceCql(keyspace), ct);
         if (_config.Flavor == CassandraFlavor.Keyspaces)
@@ -176,7 +176,7 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
             () => SchemaAsync(session, $"ALTER TABLE {keyspace}.{table} ADD {column.Name} {column.CqlType}", ct),
             async () =>
             {
-                var columns = await ReadColumnsAsync(session, keyspace, table);
+                var columns = await ReadColumnsAsync(session, keyspace, table, ct);
                 if (!columns.TryGetValue(column.Name, out var found))
                     return false;
                 EnsureSameType(keyspace, table, column, found.Type);
@@ -184,7 +184,7 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
             },
             // Apache Cassandra has no table status.
             async () => _config.Flavor != CassandraFlavor.Keyspaces
-                || IsActive(await ReadTableStatusAsync(session, keyspace, table)),
+                || IsActive(await ReadTableStatusAsync(session, keyspace, table, ct)),
             () => WaitForTableAsync(session, keyspace, table, ct),
             _config.Schema.ActivePollTimeout, ColumnLookLimit, ColumnLookDelay, ct);
 
@@ -198,7 +198,7 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
         Dictionary<string, (string Type, bool IsPrimaryKey)> columns = new();
         await WaitAsync(async () =>
         {
-            columns = await ReadColumnsAsync(session, keyspace, table.Table);
+            columns = await ReadColumnsAsync(session, keyspace, table.Table, ct);
             return (columns.Count > 0, "no column listed");
         }, $"table {keyspace}.{table.Table} did not list its columns", ct);
 
@@ -228,10 +228,10 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
             await AddColumnAsync(session, keyspace, table.Table, column, ct);
     }
 
-    private static async Task<Dictionary<string, (string Type, bool IsPrimaryKey)>> ReadColumnsAsync(ISession session, string keyspace, string table)
+    private async Task<Dictionary<string, (string Type, bool IsPrimaryKey)>> ReadColumnsAsync(ISession session, string keyspace, string table, CancellationToken ct)
     {
-        var rows = await session.ExecuteAsync(new SimpleStatement(
-            "SELECT column_name, type, kind FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?", keyspace, table));
+        var rows = await ReadAsync(session, new SimpleStatement(
+            "SELECT column_name, type, kind FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?", keyspace, table), ct);
         return rows.ToDictionary(
             row => row.GetValue<string>("column_name"),
             row => (row.GetValue<string>("type"), row.GetValue<string>("kind") is "partition_key" or "clustering"),
@@ -254,7 +254,12 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
         await _schemaGate.WaitAsync(ct);
         try
         {
-            await SendSchemaAsync(() => session.ExecuteAsync(new SimpleStatement(cql)), _config.Schema.ActivePollTimeout, PollInterval, ct);
+            var limit = _config.Schema.ActivePollTimeout;
+            // Idempotent: a CREATE has IF NOT EXISTS, and an ALTER refused because the first one was done after
+            // all is accepted by AlterUntilAddedAsync.
+            await SendSchemaAsync(
+                () => CassandraSessionFactory.ExecuteAsync(session, new SimpleStatement(cql).SetIdempotence(true), Deadline.After(limit), ct),
+                limit, PollInterval, ct);
         }
         finally
         {
@@ -262,12 +267,15 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
         }
     }
 
+    private Task<RowSet> ReadAsync(ISession session, SimpleStatement statement, CancellationToken ct)
+        => CassandraSessionFactory.ExecuteAsync(session, statement.SetIdempotence(true), _sessions.StartRequest(), ct);
+
     // system_schema_mcs.keyspaces has no status: the row appears when the keyspace is ready.
     private Task WaitForKeyspaceAsync(ISession session, string keyspace, CancellationToken ct)
         => WaitAsync(async () =>
         {
-            var rows = await session.ExecuteAsync(new SimpleStatement(
-                "SELECT keyspace_name FROM system_schema_mcs.keyspaces WHERE keyspace_name = ?", keyspace));
+            var rows = await ReadAsync(session, new SimpleStatement(
+                "SELECT keyspace_name FROM system_schema_mcs.keyspaces WHERE keyspace_name = ?", keyspace), ct);
             return (rows.Any(), "missing");
         }, $"Amazon Keyspaces keyspace {keyspace} did not appear", ct);
 
@@ -277,14 +285,14 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
             ? Task.CompletedTask
             : WaitAsync(async () =>
             {
-                var status = await ReadTableStatusAsync(session, keyspace, table);
+                var status = await ReadTableStatusAsync(session, keyspace, table, ct);
                 return (IsActive(status), status ?? "missing");
             }, $"Amazon Keyspaces table {keyspace}.{table} did not become ACTIVE", ct);
 
-    private static async Task<string?> ReadTableStatusAsync(ISession session, string keyspace, string table)
+    private async Task<string?> ReadTableStatusAsync(ISession session, string keyspace, string table, CancellationToken ct)
     {
-        var rows = await session.ExecuteAsync(new SimpleStatement(
-            "SELECT status FROM system_schema_mcs.tables WHERE keyspace_name = ? AND table_name = ?", keyspace, table));
+        var rows = await ReadAsync(session, new SimpleStatement(
+            "SELECT status FROM system_schema_mcs.tables WHERE keyspace_name = ? AND table_name = ?", keyspace, table), ct);
         return rows.FirstOrDefault()?.GetValue<string>("status");
     }
 
@@ -296,7 +304,7 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
         {
             try
             {
-                await session.ExecuteAsync(new SimpleStatement($"SELECT {column} FROM {keyspace}.{table} LIMIT 1"));
+                await ReadAsync(session, new SimpleStatement($"SELECT {column} FROM {keyspace}.{table} LIMIT 1"), ct);
                 return (true, string.Empty);
             }
             catch (InvalidQueryException e)

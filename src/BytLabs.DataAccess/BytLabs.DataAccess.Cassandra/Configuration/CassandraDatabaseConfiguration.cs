@@ -85,6 +85,23 @@ public class CassandraDatabaseConfiguration : DatabaseConfiguration
     /// </summary>
     public string Consistency { get; set; } = "LocalQuorum";
 
+    /// <summary>How long to try one server when connecting. A host name can stand for several servers. Default 2 s.</summary>
+    public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// The most time one call may take: one append, one batch of <c>AppendBatchAsync</c>, one page of
+    /// <c>QueryRangeAsync</c>. It covers the wait for a connection, preparing, the request and new tries when the
+    /// server is busy. <c>LatestAsync</c> has it per partition read. Schema statements use
+    /// <see cref="CassandraSchemaConfiguration.ActivePollTimeout"/> instead. Default 5 s.
+    /// </summary>
+    public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// How long calls fail at once after a failed connect, before a call tries to connect again; also the
+    /// longest pause between the driver's attempts to replace a lost connection. Default 10 s.
+    /// </summary>
+    public TimeSpan ReconnectDelay { get; set; } = TimeSpan.FromSeconds(10);
+
     /// <summary>Schema creation settings.</summary>
     public CassandraSchemaConfiguration Schema { get; set; } = new();
 
@@ -153,6 +170,9 @@ public class CassandraSchemaConfiguration
     /// <summary>Replication factor of keyspaces created on Apache Cassandra (SimpleStrategy).</summary>
     public int ReplicationFactor { get; set; } = 1;
 
-    /// <summary>How long to wait for a Keyspaces schema change: to be taken, when Keyspaces is busy, and then to be ready.</summary>
+    /// <summary>
+    /// How long to wait for a schema statement to be answered, for Keyspaces to take it when it is busy, and
+    /// then for the change to be ready: each on its own.
+    /// </summary>
     public TimeSpan ActivePollTimeout { get; set; } = TimeSpan.FromMinutes(2);
 }

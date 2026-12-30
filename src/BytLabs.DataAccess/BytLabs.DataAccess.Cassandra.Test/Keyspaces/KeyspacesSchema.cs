@@ -18,7 +18,7 @@ public static class KeyspacesSchema
         {
             try
             {
-                await session.ExecuteAsync(new SimpleStatement(cql));
+                await session.ExecuteAsync(new SimpleStatement(cql).SetIdempotence(true));
                 return;
             }
             catch (DriverException e) when (watch.Elapsed < KeyspacesCheckFixture.SchemaLimit && (retryAnyError || IsTooManyAtOnce(e)))
@@ -33,7 +33,7 @@ public static class KeyspacesSchema
     public static async Task<bool> KeyspaceExistsAsync(ISession session, string keyspace)
     {
         var rows = await session.ExecuteAsync(new SimpleStatement(
-            "SELECT keyspace_name FROM system_schema_mcs.keyspaces WHERE keyspace_name = ?", keyspace));
+            "SELECT keyspace_name FROM system_schema_mcs.keyspaces WHERE keyspace_name = ?", keyspace).SetIdempotence(true));
         return rows.Any();
     }
 

@@ -27,8 +27,8 @@ public class SchemaManagerTests(CassandraFixture cassandra)
 
         await manager.EnsureTenantSchemaAsync("Test", CancellationToken.None);
 
-        var rows = await sessions.GetSession().ExecuteAsync(new SimpleStatement(
-            "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?", "bytlabs_it_test"));
+        var rows = await sessions.ExecuteAsync(new SimpleStatement(
+            "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?", "bytlabs_it_test"), CancellationToken.None);
         rows.Select(r => r.GetValue<string>("table_name")).Should().Contain("sensor_readings");
     }
 
@@ -185,9 +185,10 @@ public class SchemaManagerTests(CassandraFixture cassandra)
         using var h = new Schema(cassandra, "bytlabs_added");
         await h.EnsureAsync(Table<GrownReading, SensorKey>());
         var manager = h.Manager();
+        var session = await h.SessionAsync();
 
-        var same = () => manager.AddColumnAsync(h.Session, h.Keyspace, "growing", new TimeSeriesColumn("level", "int", false), CancellationToken.None);
-        var other = () => manager.AddColumnAsync(h.Session, h.Keyspace, "growing", new TimeSeriesColumn("level", "text", false), CancellationToken.None);
+        var same = () => manager.AddColumnAsync(session, h.Keyspace, "growing", new TimeSeriesColumn("level", "int", false), CancellationToken.None);
+        var other = () => manager.AddColumnAsync(session, h.Keyspace, "growing", new TimeSeriesColumn("level", "text", false), CancellationToken.None);
 
         await same.Should().NotThrowAsync();
         await other.Should().ThrowAsync<InfrastructureException>().WithMessage("*'level'*int*text*");
@@ -256,6 +257,40 @@ public class SchemaManagerTests(CassandraFixture cassandra)
 
         sent.Should().Be(2);
         most.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task A_schema_statement_is_not_bound_by_the_request_timeout()
+    {
+        var statements = new List<IStatement>();
+        var session = new Mock<ISession>();
+        session.Setup(s => s.ExecuteAsync(It.IsAny<IStatement>())).Returns(async (IStatement statement) =>
+        {
+            statements.Add(statement);
+            await Task.Delay(300);
+            return new RowSet();
+        });
+        var config = new CassandraDatabaseConfiguration { ContactPoints = ["x"], RequestTimeout = TimeSpan.FromMilliseconds(20) };
+        using var sessions = new CassandraSessionFactory(config);
+        var manager = new CassandraSchemaManager(config, new CassandraKeyspaceResolver(config, null), sessions, []);
+
+        await manager.AddColumnAsync(session.Object, "tenant_a", "growing", new TimeSeriesColumn("level", "int", false), CancellationToken.None);
+
+        statements.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task A_schema_statement_without_an_answer_ends_at_the_poll_timeout()
+    {
+        var session = new Mock<ISession>();
+        session.Setup(s => s.ExecuteAsync(It.IsAny<IStatement>())).Returns(new TaskCompletionSource<RowSet>().Task);
+        var config = new CassandraDatabaseConfiguration { ContactPoints = ["x"], Schema = { ActivePollTimeout = TimeSpan.FromMilliseconds(100) } };
+        using var sessions = new CassandraSessionFactory(config);
+        var manager = new CassandraSchemaManager(config, new CassandraKeyspaceResolver(config, null), sessions, []);
+
+        var act = () => manager.AddColumnAsync(session.Object, "tenant_a", "growing", new TimeSeriesColumn("level", "int", false), CancellationToken.None);
+
+        await act.Should().ThrowAsync<TimeoutException>();
     }
 
     [Fact]
@@ -355,7 +390,7 @@ public class SchemaManagerTests(CassandraFixture cassandra)
 
         private CassandraSessionFactory Sessions => _sessions ??= new CassandraSessionFactory(_config);
 
-        public ISession Session => Sessions.GetSession();
+        public Task<ISession> SessionAsync() => Sessions.GetSessionAsync(CancellationToken.None);
 
         public string Keyspace => new CassandraKeyspaceResolver(_config, null).ResolveFor("Test");
 
@@ -371,7 +406,7 @@ public class SchemaManagerTests(CassandraFixture cassandra)
 
         public async Task<List<string>> ColumnsAsync()
         {
-            var rows = await Session.ExecuteAsync(new SimpleStatement(
+            var rows = await (await SessionAsync()).ExecuteAsync(new SimpleStatement(
                 "SELECT column_name, type FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?", Keyspace, "growing"));
             return rows.Select(r => $"{r.GetValue<string>("column_name")} {r.GetValue<string>("type")}").ToList();
         }

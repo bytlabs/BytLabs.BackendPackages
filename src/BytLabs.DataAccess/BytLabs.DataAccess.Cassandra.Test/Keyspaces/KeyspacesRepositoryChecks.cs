@@ -44,15 +44,16 @@ public sealed class KeyspacesRepositoryFixture : IAsyncLifetime
 
     private CassandraSessionFactory Sessions => _sessions ??= new CassandraSessionFactory(Config);
 
-    public ISession Session => Sessions.GetSession();
+    /// <summary>Set by <see cref="EnsureSchemaAsync"/>.</summary>
+    public ISession Session { get; private set; } = null!;
 
     /// <summary>Makes the tenant's keyspace and <paramref name="tables"/> through the schema manager.</summary>
-    public Task EnsureSchemaAsync(params ITimeSeriesTableDefinition[] tables)
+    public async Task EnsureSchemaAsync(params ITimeSeriesTableDefinition[] tables)
     {
         // Connected first: when the sign-in fails, there is no keyspace for the cleanup to drop.
-        _ = Sessions.GetSession();
+        Session = await Sessions.GetSessionAsync(CancellationToken.None);
         _keyspaceRequested = true;
-        return new CassandraSchemaManager(Config, new CassandraKeyspaceResolver(Config, null), Sessions, tables)
+        await new CassandraSchemaManager(Config, new CassandraKeyspaceResolver(Config, null), Sessions, tables)
             .EnsureTenantSchemaAsync(Tenant, CancellationToken.None);
     }
 
@@ -74,13 +75,13 @@ public sealed class KeyspacesRepositoryFixture : IAsyncLifetime
         try
         {
             if (_keyspaceRequested)
-                await KeyspacesSchema.DropKeyspaceAsync(_sessions.GetSession(), Keyspace);
+                await KeyspacesSchema.DropKeyspaceAsync(Session, Keyspace);
         }
         catch (Exception e)
         {
             // No inner exception: a driver error can name the user or an ARN.
             throw new InvalidOperationException(
-                Mask($"Cleanup of keyspace {Keyspace} failed (check it by hand): {e.GetType().Name}: {e.Message}"));
+                Mask($"Cleanup of keyspace {Keyspace} failed (check it by hand): {KeyspacesRedaction.Describe(e)}"));
         }
         finally
         {
@@ -194,7 +195,7 @@ public sealed class KeyspacesRepositoryChecks(KeyspacesRepositoryFixture keyspac
         catch (Exception e)
         {
             throw new InvalidOperationException(
-                keyspaces.Mask($"The check failed: {e.GetType().Name}: {e.Message}\n{e.StackTrace}"));
+                keyspaces.Mask($"The check failed: {KeyspacesRedaction.Describe(e)}\n{e.StackTrace}"));
         }
     }
 }

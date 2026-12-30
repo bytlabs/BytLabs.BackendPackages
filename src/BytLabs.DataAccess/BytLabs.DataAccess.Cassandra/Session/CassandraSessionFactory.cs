@@ -13,18 +13,26 @@ namespace BytLabs.DataAccess.Cassandra.Session;
 /// (the driver recommends one per application). The session has no default keyspace: statements
 /// use fully-qualified <c>keyspace.table</c> names, so one session serves every tenant.
 /// </summary>
+/// <remarks>
+/// Nothing here holds a thread while Cassandra is slow or away: callers share one connect in the
+/// background, and wait for it and for their request at most <c>RequestTimeout</c>. Once connected, the
+/// driver replaces lost connections by itself, at most <c>ReconnectDelay</c> apart.
+/// </remarks>
 public sealed class CassandraSessionFactory : IDisposable
 {
     private readonly CassandraDatabaseConfiguration _config;
     private readonly object _gate = new();
     private Cluster? _cluster;
-    private ISession? _session;
+    private Task<ISession>? _connect;
+    private Deadline _nextConnect;
+    private bool _disposed;
 
     /// <summary>
-    /// Initializes the factory. Nothing connects until <see cref="GetSession"/> is first called.
+    /// Initializes the factory. Nothing connects until <see cref="GetSessionAsync(CancellationToken)"/> or
+    /// <see cref="ExecuteAsync(IStatement,CancellationToken)"/> is first called.
     /// </summary>
     /// <exception cref="NotSupportedException"><c>Auth.Mode</c> is <c>AwsSigV4</c>.</exception>
-    /// <exception cref="InfrastructureException">The configuration cannot work (no contact points, bad consistency name).</exception>
+    /// <exception cref="InfrastructureException">The configuration cannot work (no contact points, bad consistency name, a time limit that is not positive).</exception>
     public CassandraSessionFactory(CassandraDatabaseConfiguration config)
     {
         GuardClause.ArgumentIsNotNull(config, nameof(config));
@@ -36,6 +44,11 @@ public sealed class CassandraSessionFactory : IDisposable
         if (config.ContactPoints.Count == 0)
             throw new InfrastructureException("A Cassandra data source needs at least one entry in ContactPoints.");
 
+        EnsureTimeLimit(config.ConnectTimeout, nameof(config.ConnectTimeout));
+        EnsureTimeLimit(config.RequestTimeout, nameof(config.RequestTimeout));
+        EnsureTimeLimit(config.ReconnectDelay, nameof(config.ReconnectDelay));
+        EnsureTimeLimit(config.Schema.ActivePollTimeout, $"{nameof(config.Schema)}.{nameof(config.Schema.ActivePollTimeout)}");
+
         Consistency = ParseConsistency(config.Consistency);
         _config = config;
     }
@@ -44,43 +57,129 @@ public sealed class CassandraSessionFactory : IDisposable
     public ConsistencyLevel Consistency { get; }
 
     /// <summary>
-    /// Returns the source's session, connecting on first use.
+    /// Returns the source's session, connecting on first use. Callers at the same time share one connect, which
+    /// goes on when a caller stops waiting. After a failed connect, calls fail at once for <c>ReconnectDelay</c>;
+    /// the next one then starts a new connect.
     /// </summary>
-    public ISession GetSession()
+    /// <param name="ct">Ends this caller's wait only.</param>
+    /// <exception cref="InfrastructureException">Cassandra cannot be reached, or not within <c>RequestTimeout</c>.</exception>
+    /// <exception cref="ObjectDisposedException">The factory is disposed.</exception>
+    public Task<ISession> GetSessionAsync(CancellationToken ct) => GetSessionAsync(StartRequest(), ct);
+
+    /// <summary>
+    /// Runs a statement, connecting first when needed. Connecting, the request and any new tries together take at
+    /// most <c>RequestTimeout</c>. A statement marked idempotent is tried again while the server is busy.
+    /// </summary>
+    /// <exception cref="InfrastructureException">Cassandra cannot be reached.</exception>
+    /// <exception cref="TimeoutException">The request took longer than <c>RequestTimeout</c>. When the server was
+    /// too busy to take it, its own error is the inner exception.</exception>
+    public async Task<RowSet> ExecuteAsync(IStatement statement, CancellationToken ct)
     {
-        if (_session != null)
-            return _session;
+        GuardClause.ArgumentIsNotNull(statement, nameof(statement));
 
-        lock (_gate)
+        var deadline = StartRequest();
+        return await ExecuteAsync(await GetSessionAsync(deadline, ct), statement, deadline, ct);
+    }
+
+    /// <summary>The deadline of a call that starts now.</summary>
+    internal Deadline StartRequest() => Deadline.After(_config.RequestTimeout);
+
+    /// <summary>As <see cref="GetSessionAsync(CancellationToken)"/>, as one step of a call with a deadline.</summary>
+    internal async Task<ISession> GetSessionAsync(Deadline deadline, CancellationToken ct)
+    {
+        try
         {
-            if (_session != null)
-                return _session;
-
-            var cluster = BuildCluster();
-            try
-            {
-                _session = cluster.Connect();
-                _cluster = cluster;
-            }
-            catch
-            {
-                cluster.Dispose();
-                throw;
-            }
-
-            return _session;
+            return await SharedConnect().WithinAsync(deadline.Left, ct);
+        }
+        catch (TimeoutException e)
+        {
+            throw new InfrastructureException(LimitedRequest.Unreachable, e);
         }
     }
 
-    /// <summary>Shuts the cluster down.</summary>
+    /// <summary>As <see cref="ExecuteAsync(IStatement,CancellationToken)"/>, as one step of a call with a deadline.</summary>
+    internal static async Task<RowSet> ExecuteAsync(ISession session, IStatement statement, Deadline deadline, CancellationToken ct)
+    {
+        var own = statement.ReadTimeoutMillis;
+        try
+        {
+            return await LimitedRequest.RunAsync(left =>
+            {
+                // The driver gives the request up when the caller does.
+                var millis = Millis(left);
+                statement.SetReadTimeoutMillis(own > 0 ? Math.Min(own, millis) : millis);
+                return session.ExecuteAsync(statement);
+            }, statement.IsIdempotent == true, deadline, ct);
+        }
+        finally
+        {
+            statement.SetReadTimeoutMillis(own);
+        }
+    }
+
+    /// <summary>Shuts the cluster down. A connect that is still running shuts its own down when it ends.</summary>
     public void Dispose()
+    {
+        Cluster? cluster;
+        lock (_gate)
+        {
+            _disposed = true;
+            cluster = _cluster;
+            _cluster = null;
+        }
+
+        // Also disposes its session.
+        cluster?.Dispose();
+    }
+
+    private Task<ISession> SharedConnect()
     {
         lock (_gate)
         {
-            _session?.Dispose();
-            _cluster?.Dispose();
-            _session = null;
-            _cluster = null;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_connect == null || (_connect.IsFaulted && _nextConnect.Left == TimeSpan.Zero))
+                // On the pool: building a cluster reads the certificate file, among other things.
+                _connect = Task.Run(ConnectAsync);
+            return _connect;
+        }
+    }
+
+    private async Task<ISession> ConnectAsync()
+    {
+        Cluster? cluster = null;
+        try
+        {
+            cluster = BuildCluster();
+            var session = await cluster.ConnectAsync();
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                _cluster = cluster;
+            }
+
+            return session;
+        }
+        catch (Exception e)
+        {
+            await ShutDownAsync(cluster);
+            lock (_gate)
+                _nextConnect = Deadline.After(_config.ReconnectDelay);
+            if (e is ObjectDisposedException && _disposed)
+                throw;
+            throw new InfrastructureException(LimitedRequest.Unreachable, e);
+        }
+    }
+
+    private static async Task ShutDownAsync(Cluster? cluster)
+    {
+        try
+        {
+            if (cluster != null)
+                await cluster.ShutdownAsync();
+        }
+        catch (Exception)
+        {
+            // Why the connect failed is what the caller needs to see.
         }
     }
 
@@ -90,7 +189,18 @@ public sealed class CassandraSessionFactory : IDisposable
             .AddContactPoints(_config.ContactPoints.ToArray())
             .WithPort(_config.Port)
             .WithLoadBalancingPolicy(new TokenAwarePolicy(new DCAwareRoundRobinPolicy(_config.LocalDatacenter)))
-            .WithQueryOptions(new QueryOptions().SetConsistencyLevel(Consistency));
+            .WithQueryOptions(new QueryOptions().SetConsistencyLevel(Consistency))
+            // Host names are looked up while connecting, not in Build(), which would hold a thread for it.
+            .WithUnresolvedContactPoints(true)
+            .WithSocketOptions(new SocketOptions()
+                .SetConnectTimeoutMillis(Millis(_config.ConnectTimeout))
+                .SetReadTimeoutMillis(Millis(_config.RequestTimeout))
+                // A connection that went silent is replaced after this many unanswered requests (the driver's own
+                // number is 64: minutes of failed calls on a source with little traffic).
+                .SetDefunctReadTimeoutThreshold(10))
+            .WithRetryPolicy(new NextServerRetryPolicy())
+            .WithReconnectionPolicy(new ExponentialReconnectionPolicy(
+                Math.Min(1000, Millis(_config.ReconnectDelay)), Millis(_config.ReconnectDelay)));
 
         if (_config.Tls.Enabled)
             builder = builder.WithSSL(BuildSslOptions(_config.Tls));
@@ -120,6 +230,16 @@ public sealed class CassandraSessionFactory : IDisposable
             chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
             return chain.Build(new X509Certificate2(certificate));
         });
+    }
+
+    // Whole milliseconds, rounded up: the driver reads 0 as "no limit".
+    private static int Millis(TimeSpan time) => (int)Math.Max(1, Math.Ceiling(time.TotalMilliseconds));
+
+    private static void EnsureTimeLimit(TimeSpan value, string setting)
+    {
+        // The driver counts milliseconds in an int.
+        if (value <= TimeSpan.Zero || value.TotalMilliseconds > int.MaxValue)
+            throw new InfrastructureException($"{setting} of a Cassandra data source must be more than zero and at most 24 days, but is {value}.");
     }
 
     private static ConsistencyLevel ParseConsistency(string value)

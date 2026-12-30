@@ -72,6 +72,10 @@ public sealed class KeyspacesSettings
 /// </summary>
 public static class KeyspacesRedaction
 {
+    /// <summary>The error and its causes, one line each. Not masked.</summary>
+    public static string Describe(Exception e)
+        => $"{e.GetType().Name}: {e.Message}" + (e.InnerException == null ? string.Empty : $"\ncaused by {Describe(e.InnerException)}");
+
     public static string Mask(string? text, string? username, string? password)
     {
         var masked = text ?? string.Empty;

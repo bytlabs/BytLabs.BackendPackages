@@ -37,7 +37,7 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
 
     public string Keyspace { get; } = "bytlabs_check_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(3)).ToLowerInvariant();
 
-    public ISession Session => _sessions!.GetSession();
+    public ISession Session { get; private set; } = null!;
 
     public TimeSpan KeyspaceCreation { get; private set; }
 
@@ -57,7 +57,7 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
     /// (<c>user-at-account</c>) or an ARN, and both hold the AWS account number.
     /// </summary>
     public Exception Masked(string what, Exception e)
-        => new InvalidOperationException(Mask($"{what}: {e.GetType().Name}: {e.Message}\n{e.StackTrace}"));
+        => new InvalidOperationException(Mask($"{what}: {KeyspacesRedaction.Describe(e)}\n{e.StackTrace}"));
 
     public async Task InitializeAsync()
     {
@@ -69,7 +69,7 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
         {
             _sessions = new CassandraSessionFactory(_settings.ToConfig("bytlabs_check"));
             // Connected first: when the sign-in fails, there is no keyspace for the cleanup to drop.
-            _ = Session;
+            Session = await _sessions.GetSessionAsync(CancellationToken.None);
             var watch = Stopwatch.StartNew();
             _keyspaceRequested = true;
             await SchemaAsync($"CREATE KEYSPACE IF NOT EXISTS {Keyspace} WITH replication = {{'class':'SingleRegionStrategy'}}");

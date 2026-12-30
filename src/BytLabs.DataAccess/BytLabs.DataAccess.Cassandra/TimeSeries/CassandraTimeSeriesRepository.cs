@@ -80,11 +80,12 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
         if (expired)
             return;
 
-        var insert = await _statements.GetAsync(InsertCql(_keyspaces.ResolveCurrent(), ttl.HasValue));
+        var deadline = _sessions.StartRequest();
+        var insert = await _statements.GetAsync(InsertCql(_keyspaces.ResolveCurrent(), ttl.HasValue), deadline, ct);
         var statement = Bind(insert, point, ttl)
             .SetConsistencyLevel(_sessions.Consistency)
             .SetIdempotence(true);
-        await _sessions.GetSession().ExecuteAsync(statement);
+        await ExecuteAsync(statement, deadline, ct);
     }
 
     /// <inheritdoc />
@@ -96,6 +97,7 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
     /// Points are grouped by partition <c>(series, bucket)</c>; each group is sent as unlogged batches
     /// of at most <c>MaxBatchSize</c> statements, with at most <c>MaxConcurrentWrites</c> batches in
     /// flight. If a batch fails, the others still complete and the first failure is rethrown.
+    /// <c>RequestTimeout</c> holds for each batch; use <paramref name="ct"/> to limit the whole call.
     /// </remarks>
     public async Task AppendBatchAsync(IReadOnlyCollection<TPoint> points, Func<TPoint, DateTimeOffset?> expiresAt, CancellationToken ct)
     {
@@ -118,14 +120,14 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
         if (live.Count == 0)
             return;
 
+        var deadline = _sessions.StartRequest();
         var keyspace = _keyspaces.ResolveCurrent();
         var expiring = live.Any(row => row.Ttl.HasValue)
-            ? await _statements.GetAsync(InsertCql(keyspace, withTtl: true))
+            ? await _statements.GetAsync(InsertCql(keyspace, withTtl: true), deadline, ct)
             : null;
         var lasting = live.Any(row => !row.Ttl.HasValue)
-            ? await _statements.GetAsync(InsertCql(keyspace, withTtl: false))
+            ? await _statements.GetAsync(InsertCql(keyspace, withTtl: false), deadline, ct)
             : null;
-        var session = _sessions.GetSession();
         var maxBatch = Math.Max(1, _config.MaxBatchSize);
 
         var batches = live
@@ -142,13 +144,16 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
             })
             .ToList();
 
-        using var gate = new SemaphoreSlim(Math.Max(1, _config.MaxConcurrentWrites));
-        var writes = batches.Select(async batch =>
+        var concurrent = Math.Max(1, _config.MaxConcurrentWrites);
+        using var gate = new SemaphoreSlim(concurrent);
+        var writes = batches.Select(async (batch, index) =>
         {
             await gate.WaitAsync(ct);
             try
             {
-                await session.ExecuteAsync(batch);
+                // The first ones have waited for the connection and the prepare; the others for their turn,
+                // which does not count.
+                await ExecuteAsync(batch, index < concurrent ? deadline : _sessions.StartRequest(), ct);
             }
             finally
             {
@@ -177,6 +182,9 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
         var seconds = left.Ticks / TimeSpan.TicksPerSecond + (left.Ticks % TimeSpan.TicksPerSecond > 0 ? 1 : 0);
         return (int)Math.Min(seconds, MaxTtlSeconds);
     }
+
+    private async Task<RowSet> ExecuteAsync(IStatement statement, Deadline deadline, CancellationToken ct)
+        => await CassandraSessionFactory.ExecuteAsync(await _sessions.GetSessionAsync(deadline, ct), statement, deadline, ct);
 
     private string InsertCql(string keyspace, bool withTtl)
         => $"INSERT INTO {keyspace}.{_options.Table} ({_columnList}) VALUES ({_placeholders})"

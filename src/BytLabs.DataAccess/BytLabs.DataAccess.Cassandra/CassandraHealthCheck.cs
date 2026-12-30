@@ -14,7 +14,7 @@ public sealed class CassandraHealthCheck(CassandraSessionFactory sessions) : IHe
     {
         try
         {
-            await sessions.GetSession().ExecuteAsync(new SimpleStatement("SELECT now() FROM system.local"));
+            await sessions.ExecuteAsync(new SimpleStatement("SELECT now() FROM system.local").SetIdempotence(true), cancellationToken);
             return HealthCheckResult.Healthy();
         }
         catch (Exception ex)
