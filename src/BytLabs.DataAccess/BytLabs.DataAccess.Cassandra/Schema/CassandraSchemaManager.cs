@@ -292,7 +292,7 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
     /// Sends an <c>ALTER TABLE … ADD</c> until the column is there. A refused one is not judged by its text:
     /// the column is looked for, for up to <paramref name="lookLimit"/>, since another process may be adding
     /// it; a table that is not ACTIVE is waited for and the statement sent again, until <paramref name="limit"/>.
-    /// Otherwise the refusal surfaces.
+    /// Otherwise the refusal surfaces. When that wait gives up, the refusal is its cause.
     /// </summary>
     internal static async Task AlterUntilAddedAsync(Func<Task> alter, Func<Task<bool>> isAdded, Func<Task<bool>> isActive,
         Func<Task> waitActive, TimeSpan limit, TimeSpan lookLimit, TimeSpan lookDelay, CancellationToken ct)
@@ -305,7 +305,7 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
                 await alter();
                 return;
             }
-            catch (InvalidQueryException)
+            catch (InvalidQueryException refused)
             {
                 var lookUntil = DateTimeOffset.UtcNow + lookLimit;
                 while (true)
@@ -322,7 +322,14 @@ public sealed class CassandraSchemaManager : ICassandraSchemaManager
 
                 if (DateTimeOffset.UtcNow >= deadline)
                     throw;
-                await waitActive();
+                try
+                {
+                    await waitActive();
+                }
+                catch (InfrastructureException gaveUp)
+                {
+                    throw new InfrastructureException(gaveUp.Message, refused);
+                }
             }
         }
     }

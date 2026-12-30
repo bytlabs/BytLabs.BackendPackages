@@ -504,6 +504,22 @@ public class SchemaManagerTests(CassandraFixture cassandra)
         alter.Sent.Should().Be(1);
     }
 
+    [Fact]
+    public async Task A_wait_for_a_busy_table_that_times_out_keeps_the_refusal_as_its_cause()
+    {
+        var alter = new Alter(refusals: 1)
+        {
+            BusyAfterReads = 0,
+            WaitFailure = new InfrastructureException("not ACTIVE in time"),
+        };
+
+        var act = () => alter.RunAsync(lookLimit: TimeSpan.FromMinutes(1));
+
+        (await act.Should().ThrowAsync<InfrastructureException>().WithMessage("not ACTIVE in time"))
+            .WithInnerException<InvalidQueryException>().WithMessage("refused");
+        alter.Sent.Should().Be(1);
+    }
+
     /// <summary>A faked <c>ALTER TABLE</c> and what the server shows around it.</summary>
     private sealed class Alter(int refusals)
     {
@@ -514,6 +530,9 @@ public class SchemaManagerTests(CassandraFixture cassandra)
 
         /// <summary>The table reads busy after this many ACTIVE reads, until waited for; never when <c>null</c>.</summary>
         public int? BusyAfterReads { get; init; }
+
+        /// <summary>What waiting for the busy table ends with; it succeeds when <c>null</c>.</summary>
+        public Exception? WaitFailure { get; init; }
 
         public int Sent { get; private set; }
 
@@ -529,7 +548,7 @@ public class SchemaManagerTests(CassandraFixture cassandra)
                 () =>
                 {
                     Waits++;
-                    return Task.CompletedTask;
+                    return WaitFailure == null ? Task.CompletedTask : Task.FromException(WaitFailure);
                 },
                 limit ?? TimeSpan.FromMinutes(1), lookLimit, TimeSpan.FromMilliseconds(1), CancellationToken.None);
     }

@@ -21,6 +21,7 @@ public sealed class TimeSeriesOptions
     /// <summary>
     /// When set, a <c>null</c> value is not written at all, so no tombstone is made and a row that is
     /// already there keeps its old value. Default <c>false</c>: <c>null</c> overwrites.
+    /// Unsafe where a different reading can overwrite a row: see <c>TimeSeriesOptionsBuilder.LeaveNullsUnset</c>.
     /// </summary>
     public bool LeaveNullsUnset { get; init; }
 

@@ -120,6 +120,19 @@ public class MixedSourceTests(CassandraFixture cassandra) : IDisposable
     }
 
     [Fact]
+    public void Two_Cassandra_sources_each_start_their_connection()
+    {
+        var services = new ServiceCollection();
+        services.AddFakeLogging();
+        var builder = services.AddDataAccess();
+        builder.AddCassandra("Telemetry", new CassandraDatabaseConfiguration { ContactPoints = ["x"] });
+        builder.AddCassandra("Audit", new CassandraDatabaseConfiguration { ContactPoints = ["x"] });
+        using var provider = services.BuildServiceProvider();
+
+        provider.GetServices<IHostedService>().OfType<Session.CassandraConnectionStarter>().Should().HaveCount(2);
+    }
+
+    [Fact]
     public void AddCassandra_with_UseTransactions_true_throws()
         => FluentActions.Invoking(() => new ServiceCollection().AddDataAccess()
                 .AddCassandra("Telemetry", new CassandraDatabaseConfiguration { UseTransactions = true, ContactPoints = ["x"] }))
