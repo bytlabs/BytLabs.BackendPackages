@@ -86,6 +86,9 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredKeyedService<CassandraSessionFactory>(key),
             sp.GetKeyedServices<ITimeSeriesTableDefinition>(key)));
 
+        if (config.Schema.CreateOnFirstUse)
+            services.AddKeyedSingleton(name, (sp, key) => new TenantSchemaGate(sp.GetRequiredKeyedService<ICassandraSchemaManager>(key)));
+
         services.AddKeyedScoped<IDataSourceUnitOfWork>(name, (_, _) => new CassandraUnitOfWork(name));
         services.AddScoped<IDataSourceUnitOfWork>(sp => sp.GetRequiredKeyedService<IDataSourceUnitOfWork>(name));
 

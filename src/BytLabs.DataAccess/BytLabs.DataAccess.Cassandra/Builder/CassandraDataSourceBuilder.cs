@@ -53,7 +53,9 @@ public sealed class CassandraDataSourceBuilder : DataSourceBuilder
             sp.GetRequiredKeyedService<CassandraKeyspaceResolver>(name),
             map,
             options,
-            config));
+            config,
+            // Registered only with Schema.CreateOnFirstUse.
+            schemaGate: sp.GetKeyedService<TenantSchemaGate>(name)));
 
         return this;
     }

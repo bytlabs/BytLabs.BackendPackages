@@ -29,6 +29,9 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
         if (from >= to)
             return; // no stored time lies in the window
 
+        if (_schemaGate != null)
+            await _schemaGate.EnsureAsync(_keyspaces.CurrentTenantId(), ct);
+
         // The first statement's also covers connecting and preparing.
         Deadline? first = _sessions.StartRequest();
         var keyspace = _keyspaces.ResolveCurrent();

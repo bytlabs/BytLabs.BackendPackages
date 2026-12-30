@@ -76,6 +76,9 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey>
         var cursor = token?.BucketStart ?? (newestFirst ? lastBucket : firstBucket);
         var paging = token?.PagingBytes;
 
+        if (_schemaGate != null)
+            await _schemaGate.EnsureAsync(_keyspaces.CurrentTenantId(), ct);
+
         // The first read's also covers connecting and preparing.
         var deadline = _sessions.StartRequest();
         var select = await _statements.GetAsync(SelectCql(_keyspaces.ResolveCurrent(), newestFirst), deadline, ct);

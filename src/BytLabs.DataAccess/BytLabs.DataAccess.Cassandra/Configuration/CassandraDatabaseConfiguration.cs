@@ -174,6 +174,13 @@ public class CassandraSchemaConfiguration
     /// </summary>
     public bool CreateIfMissing { get; set; }
 
+    /// <summary>
+    /// Create a tenant's keyspace and tables the first time a time-series repository is used for it, unlisted
+    /// tenants included. For development and tests only. Never use it in production: any tenant key that reaches
+    /// a request would make a keyspace. Default <c>false</c>.
+    /// </summary>
+    public bool CreateOnFirstUse { get; set; }
+
     /// <summary>Replication factor of keyspaces created on Apache Cassandra (SimpleStrategy).</summary>
     public int ReplicationFactor { get; set; } = 1;
 

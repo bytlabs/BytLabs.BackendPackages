@@ -42,8 +42,10 @@ public sealed class CassandraKeyspaceResolver
 
     /// <summary>The keyspace of the current tenant (from <see cref="ITenantIdProvider"/>).</summary>
     /// <exception cref="InfrastructureException">As for <see cref="ResolveFor"/>.</exception>
-    public string ResolveCurrent()
-        => ResolveFor((_tenants ?? throw new InfrastructureException("This keyspace resolver has no tenant provider.")).GetTenantId().Value);
+    public string ResolveCurrent() => ResolveFor(CurrentTenantId());
+
+    internal string CurrentTenantId()
+        => (_tenants ?? throw new InfrastructureException("This keyspace resolver has no tenant provider.")).GetTenantId().Value;
 
     /// <summary>
     /// The keyspace of a tenant: the configured one, or, when the source allows unlisted tenants,

@@ -1,5 +1,6 @@
 using BytLabs.Application.DataAccess.TimeSeries;
 using BytLabs.DataAccess.Cassandra.Configuration;
+using BytLabs.DataAccess.Cassandra.Schema;
 using BytLabs.DataAccess.Cassandra.Session;
 using BytLabs.DataAccess.Cassandra.Tenancy;
 using BytLabs.Domain.TimeSeries;
@@ -39,6 +40,7 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
     private readonly string _columnList;
     private readonly string _placeholders;
     private readonly TimeProvider _clock;
+    private readonly TenantSchemaGate? _schemaGate;
 
     /// <summary>Initializes the repository.</summary>
     public CassandraTimeSeriesRepository(
@@ -48,7 +50,8 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
         TimeSeriesTableMap<TPoint, TKey> map,
         TimeSeriesOptions options,
         CassandraDatabaseConfiguration config,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        TenantSchemaGate? schemaGate = null)
     {
         GuardClause.ArgumentIsNotNull(sessions, nameof(sessions));
         GuardClause.ArgumentIsNotNull(statements, nameof(statements));
@@ -63,6 +66,7 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
         _options = options;
         _config = config;
         _clock = clock ?? TimeProvider.System;
+        _schemaGate = schemaGate;
         _columnList = string.Join(", ", map.Columns);
         _placeholders = string.Join(", ", map.Columns.Select(_ => "?"));
     }
@@ -79,6 +83,10 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
         var ttl = TtlSeconds(expiresAt, _options.Ttl, _clock.GetUtcNow(), out var expired);
         if (expired)
             return;
+
+        // Before the request's time limit starts: making a schema has its own.
+        if (_schemaGate != null)
+            await _schemaGate.EnsureAsync(_keyspaces.CurrentTenantId(), ct);
 
         var deadline = _sessions.StartRequest();
         var insert = await _statements.GetAsync(InsertCql(_keyspaces.ResolveCurrent(), ttl.HasValue), deadline, ct);
@@ -119,6 +127,9 @@ public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeS
 
         if (live.Count == 0)
             return;
+
+        if (_schemaGate != null)
+            await _schemaGate.EnsureAsync(_keyspaces.CurrentTenantId(), ct);
 
         var deadline = _sessions.StartRequest();
         var keyspace = _keyspaces.ResolveCurrent();
