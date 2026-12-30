@@ -9,7 +9,7 @@ namespace BytLabs.DataAccess.Cassandra.Test.Keyspaces;
 
 /// <summary>
 /// One keyspace, <c>bytlabs_check_{6 hex}</c>, for the whole class, with one table per check. The
-/// ordinary tables are created together, so the run waits for Keyspaces only once. Does nothing
+/// tables are created one at a time: Keyspaces refuses simultaneous schema statements. Does nothing
 /// without settings: xUnit builds the fixture even when every test is skipped.
 /// </summary>
 public sealed class KeyspacesCheckFixture : IAsyncLifetime
@@ -27,6 +27,10 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
     private CassandraSessionFactory? _sessions;
     private KeyspacesSettings? _settings;
     private bool _keyspaceRequested;
+    private int _schemaRefusals;
+
+    /// <summary>How often Keyspaces refused a schema statement as one too many at once.</summary>
+    public int SchemaRefusals => _schemaRefusals;
 
     /// <summary>Bucket of every row the checks write.</summary>
     public static readonly DateTimeOffset Bucket = new(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
@@ -64,10 +68,11 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
         try
         {
             _sessions = new CassandraSessionFactory(_settings.ToConfig("bytlabs_check"));
+            // Connected first: when the sign-in fails, there is no keyspace for the cleanup to drop.
+            _ = Session;
             var watch = Stopwatch.StartNew();
             _keyspaceRequested = true;
-            await Session.ExecuteAsync(new SimpleStatement(
-                $"CREATE KEYSPACE {Keyspace} WITH replication = {{'class':'SingleRegionStrategy'}}"));
+            await SchemaAsync($"CREATE KEYSPACE IF NOT EXISTS {Keyspace} WITH replication = {{'class':'SingleRegionStrategy'}}");
             // system_schema_mcs.keyspaces has no status: the row appears when the keyspace is ready.
             await WaitAsync(KeyspaceExistsAsync, exists => exists, SchemaLimit, _ => $"keyspace {Keyspace} to appear");
             KeyspaceCreation = watch.Elapsed;
@@ -79,15 +84,13 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
                 .Append((Name: "t_points_row", Cql: PointsTableCql("t_points_row")))
                 .Append((Name: "t_points_row_11", Cql: PointsTableCql("t_points_row_11")));
 
-            var created = await Task.WhenAll(tables.Select(async table =>
+            foreach (var (name, cql) in tables)
             {
                 var tableWatch = Stopwatch.StartNew();
-                await Session.ExecuteAsync(new SimpleStatement(table.Cql));
-                await WaitActiveAsync(table.Name);
-                return (table.Name, tableWatch.Elapsed);
-            }));
-            foreach (var (name, elapsed) in created)
-                TableCreation[name] = elapsed;
+                await SchemaAsync(cql.Replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
+                await WaitActiveAsync(name);
+                TableCreation[name] = tableWatch.Elapsed;
+            }
 
             TtlProbe = ProbeTtlAsync("t_ttl", withRowThatStays: true);
             TtlOffProbe = ProbeTtlAsync("t_ttl_off", withRowThatStays: false);
@@ -119,23 +122,8 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
         {
             if (_keyspaceRequested)
             {
-                // Tried again while it fails: a table still being created can hold the drop up.
-                await WaitAsync(
-                    async () =>
-                    {
-                        try
-                        {
-                            await Session.ExecuteAsync(new SimpleStatement($"DROP KEYSPACE IF EXISTS {Keyspace}"));
-                            return null;
-                        }
-                        catch (DriverException e)
-                        {
-                            return Mask(e.Message);
-                        }
-                    },
-                    error => error == null,
-                    SchemaLimit,
-                    error => $"DROP KEYSPACE {Keyspace} to be accepted (drop it by hand). Last error: {error}");
+                // Tried again on any driver error: a table still being created can hold the drop up.
+                await SchemaAsync($"DROP KEYSPACE IF EXISTS {Keyspace}", retryAnyError: true);
                 await WaitAsync(KeyspaceExistsAsync, exists => !exists, SchemaLimit,
                     _ => $"keyspace {Keyspace} to be gone (check it by hand)");
             }
@@ -150,6 +138,32 @@ public sealed class KeyspacesCheckFixture : IAsyncLifetime
             _sessions = null;
         }
     }
+
+    /// <summary>
+    /// Sends a schema statement. Refused as one too many at once, it is sent again after 2 s until
+    /// <see cref="SchemaLimit"/>; any other error surfaces at once, unless <paramref name="retryAnyError"/>.
+    /// </summary>
+    public async Task SchemaAsync(string cql, bool retryAnyError = false)
+    {
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                await Session.ExecuteAsync(new SimpleStatement(cql));
+                return;
+            }
+            catch (DriverException e) when (watch.Elapsed < SchemaLimit && (retryAnyError || IsTooManyAtOnce(e)))
+            {
+                if (IsTooManyAtOnce(e))
+                    Interlocked.Increment(ref _schemaRefusals);
+                await Task.Delay(TimeSpan.FromSeconds(2));
+            }
+        }
+    }
+
+    private static bool IsTooManyAtOnce(DriverException e)
+        => e is InvalidQueryException && e.Message.Contains("Too many concurrent requests", StringComparison.OrdinalIgnoreCase);
 
     public string TableCql(string table, bool ttlProperty = true)
         => $"CREATE TABLE {Keyspace}.{table} (k text, bucket timestamp, ts timestamp, d text, v int, b blob, " +
@@ -247,6 +261,7 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
     public Task Keyspace_and_table_become_active() => Guarded(async () =>
     {
         Print($"Keyspace {keyspaces.Keyspace} ready after {keyspaces.KeyspaceCreation.TotalSeconds:0.0} s.");
+        Print($"Schema statements refused as too many at once, so far: {keyspaces.SchemaRefusals}.");
         keyspaces.TableCreation.Should().NotBeEmpty();
         foreach (var (table, elapsed) in keyspaces.TableCreation.OrderBy(t => t.Value))
         {
@@ -467,7 +482,7 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
     public Task Add_column() => Guarded(async () =>
     {
         var table = $"{keyspaces.Keyspace}.t_add_column";
-        await Session.ExecuteAsync(new SimpleStatement($"ALTER TABLE {table} ADD c text"));
+        await keyspaces.SchemaAsync($"ALTER TABLE {table} ADD c text");
 
         // The table can still read ACTIVE just after the ALTER, so the write itself is tried until it is taken.
         var insert = new SimpleStatement($"INSERT INTO {table} (k, bucket, ts, d, c) VALUES (?, ?, ?, ?, ?)",
@@ -507,7 +522,7 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
         await Session.ExecuteAsync(prepared.Bind("before", Bucket, Bucket, "d", 1, Array.Empty<byte>()));
 
         var watch = Stopwatch.StartNew();
-        await Session.ExecuteAsync(new SimpleStatement($"DROP TABLE {keyspaces.Keyspace}.t_drop_remake"));
+        await keyspaces.SchemaAsync($"DROP TABLE {keyspaces.Keyspace}.t_drop_remake");
         await KeyspacesCheckFixture.WaitAsync(
             () => keyspaces.TableStatusAsync("t_drop_remake"),
             status => status == null,
@@ -516,7 +531,7 @@ public sealed class KeyspacesCqlChecks(KeyspacesCheckFixture keyspaces, ITestOut
         Print($"Table gone after {watch.Elapsed.TotalSeconds:0.0} s.");
 
         watch.Restart();
-        await Session.ExecuteAsync(new SimpleStatement(keyspaces.TableCql("t_drop_remake")));
+        await keyspaces.SchemaAsync(keyspaces.TableCql("t_drop_remake"));
         await keyspaces.WaitActiveAsync("t_drop_remake");
         Print($"Table ACTIVE again after {watch.Elapsed.TotalSeconds:0.0} s.");
 
