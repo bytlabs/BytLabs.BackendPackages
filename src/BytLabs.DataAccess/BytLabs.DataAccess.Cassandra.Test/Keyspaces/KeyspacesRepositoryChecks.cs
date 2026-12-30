@@ -17,7 +17,7 @@ namespace BytLabs.DataAccess.Cassandra.Test.Keyspaces;
 /// <summary>
 /// One listed tenant with the keyspace <c>bytlabs_check_{6 hex}</c>, made by the package's own schema
 /// manager and dropped at the end. Does nothing without settings: xUnit builds the fixture even when
-/// every test is skipped.
+/// every test is skipped. A check of an unlisted tenant makes and drops a keyspace of its own.
 /// </summary>
 public sealed class KeyspacesRepositoryFixture : IAsyncLifetime
 {
@@ -37,11 +37,28 @@ public sealed class KeyspacesRepositoryFixture : IAsyncLifetime
             if (_config != null)
                 return _config;
 
-            _config = _settings!.ToConfig("bytlabs_check");
+            _config = NewConfig();
             _config.Tenants = [new CassandraTenantConfiguration { TenantId = Tenant, Keyspace = Keyspace }];
-            _config.Schema.ActivePollTimeout = KeyspacesCheckFixture.SchemaLimit;
             return _config;
         }
+    }
+
+    private CassandraDatabaseConfiguration NewConfig()
+    {
+        var config = _settings!.ToConfig("bytlabs_check");
+        config.Schema.ActivePollTimeout = KeyspacesCheckFixture.SchemaLimit;
+        return config;
+    }
+
+    /// <summary>
+    /// A source that lists no tenant and takes unlisted ones. Its prefix keeps their keyspaces inside
+    /// <c>bytlabs_check_</c>, which is all the log-in may touch.
+    /// </summary>
+    public CassandraDatabaseConfiguration UnlistedConfig()
+    {
+        var config = NewConfig();
+        config.AllowUnlistedTenants = true;
+        return config;
     }
 
     private CassandraSessionFactory Sessions => _sessions ??= new CassandraSessionFactory(Config);
@@ -71,13 +88,27 @@ public sealed class KeyspacesRepositoryFixture : IAsyncLifetime
     public Task ClearAsync(params ITimeSeriesTableDefinition[] tables)
         => Manager(tables).ClearTenantAsync(Tenant, CancellationToken.None);
 
-    private CassandraSchemaManager Manager(ITimeSeriesTableDefinition[] tables)
-        => new(Config, new CassandraKeyspaceResolver(Config, null), Sessions, tables);
+    /// <summary>Makes an unlisted tenant's keyspace and <paramref name="tables"/>; the caller drops the keyspace.</summary>
+    public Task EnsureSchemaAsync(CassandraDatabaseConfiguration config, string tenant, params ITimeSeriesTableDefinition[] tables)
+        => Manager(config, tables).EnsureTenantSchemaAsync(tenant, CancellationToken.None);
+
+    /// <summary>Drops a keyspace and waits until it is gone.</summary>
+    public Task DropKeyspaceAsync(string keyspace) => KeyspacesSchema.DropKeyspaceAsync(Session, keyspace);
+
+    private CassandraSchemaManager Manager(ITimeSeriesTableDefinition[] tables) => Manager(Config, tables);
+
+    private CassandraSchemaManager Manager(CassandraDatabaseConfiguration config, ITimeSeriesTableDefinition[] tables)
+        => new(config, new CassandraKeyspaceResolver(config, null), Sessions, tables);
 
     public CassandraTimeSeriesRepository<TPoint, TKey> Repository<TPoint, TKey>(TimeSeriesTableMap<TPoint, TKey> map)
         where TPoint : ITimeSeriesPoint<TKey>
-        => new(Sessions, new PreparedStatementCache(Sessions), new CassandraKeyspaceResolver(Config, new TestTenants(Tenant)),
-            map, map.Options, Config);
+        => Repository(map, Config, Tenant);
+
+    public CassandraTimeSeriesRepository<TPoint, TKey> Repository<TPoint, TKey>(
+        TimeSeriesTableMap<TPoint, TKey> map, CassandraDatabaseConfiguration config, string tenant)
+        where TPoint : ITimeSeriesPoint<TKey>
+        => new(Sessions, new PreparedStatementCache(Sessions), new CassandraKeyspaceResolver(config, new TestTenants(tenant)),
+            map, map.Options, config);
 
     /// <summary>Every message that is printed or thrown goes through here.</summary>
     public string Mask(string? text) => KeyspacesRedaction.Mask(text, _settings?.Username, _settings?.Password);
@@ -92,7 +123,7 @@ public sealed class KeyspacesRepositoryFixture : IAsyncLifetime
         try
         {
             if (_keyspaceRequested)
-                await KeyspacesSchema.DropKeyspaceAsync(Session, Keyspace);
+                await DropKeyspaceAsync(Keyspace);
         }
         catch (Exception e)
         {
@@ -270,6 +301,80 @@ public sealed class KeyspacesRepositoryChecks(KeyspacesRepositoryFixture keyspac
         (await levelled.LatestAsync(key, 10, at, CancellationToken.None))
             .Should().Contain(afterLevelled).And.HaveCount(2);
         await TtlShouldBeOnAsync("t_clear", at);
+    });
+
+    [KeyspacesFact]
+    public Task Unlisted_tenant_through_the_package() => Guarded(async () =>
+    {
+        // The "-" is not allowed in a keyspace name, so the name carries the hash of the id.
+        var tenant = Convert.ToHexString(RandomNumberGenerator.GetBytes(3)).ToLowerInvariant() + "-unlisted";
+        var config = keyspaces.UnlistedConfig();
+        var keyspace = CassandraKeyspaceNaming.ForUnlisted(config.KeyspacePrefix, tenant);
+        // Checked before anything is made.
+        keyspace.Should().MatchRegex("^bytlabs_check_[0-9a-f]{6}_unlisted_[0-9a-f]{16}$");
+        output.WriteLine($"Keyspace {keyspace}");
+
+        var table = Table<GrowingReading>("t_unlisted");
+        try
+        {
+            await keyspaces.EnsureSchemaAsync(config, tenant, table);
+            var repository = keyspaces.Repository(table, config, tenant);
+
+            var key = new SensorKey(Guid.NewGuid(), "temp");
+            var at = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 60);
+            var point = new GrowingReading(key.DeviceId, key.Channel, at, 1.5);
+            await repository.AppendAsync(point, CancellationToken.None);
+
+            (await repository.LatestAsync(key, 10, at, CancellationToken.None)).Should().Equal(point);
+            // In the keyspace with the hash, not only wherever the repository looks.
+            var rows = await keyspaces.Session.ExecuteAsync(new SimpleStatement(
+                $"SELECT reading FROM {keyspace}.t_unlisted WHERE device_id = ? AND channel = ? AND bucket = ?",
+                key.DeviceId, key.Channel, TimeBucketMath.Floor(at, TimeBucket.Day)));
+            rows.Single().GetValue<double>("reading").Should().Be(1.5);
+        }
+        finally
+        {
+            await keyspaces.DropKeyspaceAsync(keyspace);
+        }
+    });
+
+    [KeyspacesFact]
+    public Task Paging_through_the_package() => Guarded(async () =>
+    {
+        var table = Table<GrowingReading>("t_pages");
+        await keyspaces.EnsureSchemaAsync(table);
+        var repository = keyspaces.Repository(table);
+
+        // 2,500 rows a second apart in one bucket.
+        var key = new SensorKey(Guid.NewGuid(), "temp");
+        var day = TimeBucketMath.Floor(DateTimeOffset.UtcNow, TimeBucket.Day).AddDays(-1);
+        var points = Enumerable.Range(0, 2500)
+            .Select(i => new GrowingReading(key.DeviceId, key.Channel, day.AddSeconds(i), i))
+            .ToList();
+        await repository.AppendBatchAsync(points, CancellationToken.None);
+
+        foreach (var order in new[] { TimeSeriesOrder.OldestFirst, TimeSeriesOrder.NewestFirst })
+        {
+            var seen = new List<GrowingReading>();
+            var pageSizes = new List<int>();
+            string? token = null;
+            var watch = Stopwatch.StartNew();
+            TimeSeriesPage<GrowingReading> page;
+            do
+            {
+                page = await repository.QueryRangeAsync(key,
+                    new TimeSeriesQuery(day, day.AddDays(1), PageSize: 1000, ContinuationToken: token, Order: order),
+                    CancellationToken.None);
+                pageSizes.Add(page.Items.Count);
+                seen.AddRange(page.Items);
+                token = page.ContinuationToken;
+                watch.Elapsed.Should().BeLessThan(TimeSpan.FromMinutes(2), "paging must end; pages so far: {0}", string.Join(", ", pageSizes));
+            } while (page.HasMore);
+
+            output.WriteLine($"{order}: pages of {string.Join(", ", pageSizes)} in {watch.Elapsed.TotalSeconds:F1} s");
+            pageSizes.Should().OnlyContain(size => size <= 1000);
+            seen.Should().Equal(order == TimeSeriesOrder.OldestFirst ? points : Enumerable.Reverse(points));
+        }
     });
 
     /// <summary>Keyspaces refuses a row's TTL unless the table has TTL switched on.</summary>
