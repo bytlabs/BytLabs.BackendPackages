@@ -111,6 +111,12 @@ public class CassandraDatabaseConfiguration : DatabaseConfiguration
 
     /// <summary>Maximum batches in flight at once during <c>AppendBatchAsync</c>.</summary>
     public int MaxConcurrentWrites { get; set; } = 32;
+
+    /// <summary>
+    /// How many rows <c>DeleteRangeAsync</c> deletes with one statement, at least 1. Amazon Keyspaces refuses
+    /// a range delete of more than 1,000 rows. Default 1000.
+    /// </summary>
+    public int MaxRowsPerDelete { get; set; } = 1000;
 }
 
 /// <summary>One tenant allowed on a Cassandra source.</summary>

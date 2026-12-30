@@ -60,6 +60,17 @@ public interface ITimeSeriesRepository<TPoint, TSeriesKey>
     Task<TimeSeriesPage<TPoint>> QueryRangeAsync(TSeriesKey key, TimeSeriesQuery query, CancellationToken ct);
 
     /// <summary>
+    /// Deletes the points of a series in the half-open window <c>[from, to)</c>. They cannot be brought back.
+    /// </summary>
+    /// <remarks>
+    /// The delete is not atomic: on failure or cancellation some points may already be gone. Calling again with
+    /// the same window is safe. A store may apply it in the background, so that a read right after still returns
+    /// some of the points, and points written into the window while it runs may or may not be deleted.
+    /// </remarks>
+    /// <exception cref="ArgumentException"><paramref name="from"/> is not before <paramref name="to"/>.</exception>
+    Task DeleteRangeAsync(TSeriesKey key, DateTimeOffset from, DateTimeOffset to, CancellationToken ct);
+
+    /// <summary>
     /// Returns up to <paramref name="count"/> newest points of a series, newest first.
     /// </summary>
     /// <remarks>

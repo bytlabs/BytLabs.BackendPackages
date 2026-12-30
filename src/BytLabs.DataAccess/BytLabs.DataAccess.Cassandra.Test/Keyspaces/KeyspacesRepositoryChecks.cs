@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
+using BytLabs.Application.DataAccess.TimeSeries;
 using BytLabs.DataAccess.Cassandra.Configuration;
 using BytLabs.DataAccess.Cassandra.Schema;
 using BytLabs.DataAccess.Cassandra.Session;
@@ -165,6 +167,54 @@ public sealed class KeyspacesRepositoryChecks(KeyspacesRepositoryFixture keyspac
 
         output.WriteLine($"{points.Count} rows {(DateTimeOffset.UtcNow - expiry).TotalSeconds:F1} s after the 5 s expiry");
         points.Should().BeEquivalentTo(new[] { hour, kept });
+    });
+
+    [KeyspacesFact]
+    public Task Delete_range_through_the_package() => Guarded(async () =>
+    {
+        var table = Table<GrowingReading>("t_delete");
+        await keyspaces.EnsureSchemaAsync(table);
+        var repository = keyspaces.Repository(table);
+
+        // 2,500 rows a second apart in one bucket; the window holds 2,200 of them, 100 in and 200 from the end.
+        var key = new SensorKey(Guid.NewGuid(), "temp");
+        var day = TimeBucketMath.Floor(DateTimeOffset.UtcNow, TimeBucket.Day).AddDays(-1);
+        var points = Enumerable.Range(0, 2500)
+            .Select(i => new GrowingReading(key.DeviceId, key.Channel, day.AddSeconds(i), i))
+            .ToList();
+        await repository.AppendBatchAsync(points, CancellationToken.None);
+
+        async Task<List<DateTimeOffset>> ReadAsync()
+        {
+            var times = new List<DateTimeOffset>();
+            string? token = null;
+            do
+            {
+                var page = await repository.QueryRangeAsync(key,
+                    new TimeSeriesQuery(day, day.AddDays(1), PageSize: 5000, ContinuationToken: token, Order: TimeSeriesOrder.OldestFirst),
+                    CancellationToken.None);
+                times.AddRange(page.Items.Select(p => p.Timestamp));
+                token = page.ContinuationToken;
+            } while (token != null);
+
+            return times;
+        }
+
+        (await ReadAsync()).Should().HaveCount(2500);
+
+        var watch = Stopwatch.StartNew();
+        await repository.DeleteRangeAsync(key, day.AddSeconds(100), day.AddSeconds(2300), CancellationToken.None);
+        output.WriteLine($"Deleted in {watch.Elapsed.TotalSeconds:F1} s");
+
+        var left = await ReadAsync();
+        while (left.Count > 300 && watch.Elapsed < TimeSpan.FromMinutes(5))
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5));
+            left = await ReadAsync();
+        }
+
+        output.WriteLine($"{left.Count} rows left after {watch.Elapsed.TotalSeconds:F1} s");
+        left.Should().Equal(points.Where((_, i) => i is < 100 or >= 2300).Select(p => p.Timestamp));
     });
 
     /// <summary>Keyspaces refuses a row's TTL unless the table has TTL switched on.</summary>

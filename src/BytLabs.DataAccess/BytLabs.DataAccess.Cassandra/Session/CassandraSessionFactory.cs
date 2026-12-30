@@ -32,7 +32,7 @@ public sealed class CassandraSessionFactory : IDisposable
     /// <see cref="ExecuteAsync(IStatement,CancellationToken)"/> is first called.
     /// </summary>
     /// <exception cref="NotSupportedException"><c>Auth.Mode</c> is <c>AwsSigV4</c>.</exception>
-    /// <exception cref="InfrastructureException">The configuration cannot work (no contact points, bad consistency name, a time limit that is not positive).</exception>
+    /// <exception cref="InfrastructureException">The configuration cannot work (no contact points, bad consistency name, a time limit that is not positive, <c>MaxRowsPerDelete</c> below 1).</exception>
     public CassandraSessionFactory(CassandraDatabaseConfiguration config)
     {
         GuardClause.ArgumentIsNotNull(config, nameof(config));
@@ -48,6 +48,10 @@ public sealed class CassandraSessionFactory : IDisposable
         EnsureTimeLimit(config.RequestTimeout, nameof(config.RequestTimeout));
         EnsureTimeLimit(config.ReconnectDelay, nameof(config.ReconnectDelay));
         EnsureTimeLimit(config.Schema.ActivePollTimeout, $"{nameof(config.Schema)}.{nameof(config.Schema.ActivePollTimeout)}");
+
+        if (config.MaxRowsPerDelete < 1)
+            throw new InfrastructureException(
+                $"{nameof(config.MaxRowsPerDelete)} of a Cassandra data source must be at least 1, but is {config.MaxRowsPerDelete}.");
 
         Consistency = ParseConsistency(config.Consistency);
         _config = config;
