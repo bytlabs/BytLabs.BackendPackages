@@ -1,7 +1,10 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using BytLabs.DataAccess.Cassandra.Configuration;
 using BytLabs.DataAccess.Cassandra.Schema;
 using BytLabs.DataAccess.Cassandra.Session;
@@ -715,6 +718,97 @@ public class NextServerRetryPolicyTests
             .DecisionType.Should().Be(RetryDecision.RetryDecisionType.Rethrow);
         policy.OnWriteTimeout(statement, ConsistencyLevel.LocalQuorum, "BATCH_LOG", 2, 0, 0)
             .DecisionType.Should().Be(RetryDecision.RetryDecisionType.Rethrow);
+    }
+}
+
+public class ServerCertificateTests
+{
+    private const SslPolicyErrors UnknownRoot = SslPolicyErrors.RemoteCertificateChainErrors;
+
+    [Fact]
+    public void A_certificate_from_an_intermediate_the_server_sent_is_trusted()
+    {
+        using var pki = new Pki();
+        using var sent = Sent(pki.Intermediate);
+
+        CassandraSessionFactory.IsTrusted(pki.Root, pki.Leaf, sent, UnknownRoot).Should().BeTrue();
+    }
+
+    [Fact]
+    public void A_certificate_with_a_missing_intermediate_is_refused()
+    {
+        using var pki = new Pki();
+        using var sent = Sent();
+
+        CassandraSessionFactory.IsTrusted(pki.Root, pki.Leaf, sent, UnknownRoot).Should().BeFalse();
+        CassandraSessionFactory.IsTrusted(pki.Root, pki.Leaf, null, UnknownRoot).Should().BeFalse();
+    }
+
+    [Fact]
+    public void A_root_the_server_sent_is_not_trusted_for_that()
+    {
+        using var ours = new Pki();
+        using var theirs = new Pki();
+        using var sent = Sent(theirs.Intermediate, theirs.Root);
+
+        CassandraSessionFactory.IsTrusted(ours.Root, theirs.Leaf, sent, UnknownRoot).Should().BeFalse();
+    }
+
+    [Fact]
+    public void A_certificate_for_another_name_is_refused()
+    {
+        using var pki = new Pki();
+        using var sent = Sent(pki.Intermediate);
+
+        CassandraSessionFactory.IsTrusted(pki.Root, pki.Leaf, sent, UnknownRoot | SslPolicyErrors.RemoteCertificateNameMismatch)
+            .Should().BeFalse();
+    }
+
+    private static X509Chain Sent(params X509Certificate2[] certificates)
+    {
+        var chain = new X509Chain();
+        chain.ChainPolicy.ExtraStore.AddRange(certificates);
+        return chain;
+    }
+
+    /// <summary>A root, an intermediate signed by it, and a server certificate signed by the intermediate.</summary>
+    private sealed class Pki : IDisposable
+    {
+        private readonly DateTimeOffset _from = DateTimeOffset.UtcNow.AddDays(-1);
+        private readonly DateTimeOffset _to = DateTimeOffset.UtcNow.AddDays(1);
+        // In the names, so that no two test runs share any.
+        private readonly string _id = Guid.NewGuid().ToString("N");
+
+        public Pki()
+        {
+            using var rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            using var intermediateKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            using var leafKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            Root = Request("root", rootKey, isCa: true).CreateSelfSigned(_from, _to);
+            Intermediate = Request("intermediate", intermediateKey, isCa: true).Create(Root, _from, _to, [1]);
+            using var signer = Intermediate.CopyWithPrivateKey(intermediateKey);
+            Leaf = Request("server", leafKey, isCa: false).Create(signer, _from, _to, [2]);
+        }
+
+        public X509Certificate2 Root { get; }
+
+        public X509Certificate2 Intermediate { get; }
+
+        public X509Certificate2 Leaf { get; }
+
+        private CertificateRequest Request(string name, ECDsa key, bool isCa)
+        {
+            var request = new CertificateRequest($"CN={name}-{_id}", key, HashAlgorithmName.SHA256);
+            request.CertificateExtensions.Add(new X509BasicConstraintsExtension(isCa, false, 0, true));
+            return request;
+        }
+
+        public void Dispose()
+        {
+            Root.Dispose();
+            Intermediate.Dispose();
+            Leaf.Dispose();
+        }
     }
 }
 

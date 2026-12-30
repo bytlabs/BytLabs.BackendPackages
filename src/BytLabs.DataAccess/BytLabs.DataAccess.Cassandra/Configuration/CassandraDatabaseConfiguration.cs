@@ -159,8 +159,8 @@ public class CassandraTlsConfiguration
     public bool Enabled { get; set; }
 
     /// <summary>
-    /// Path to a PEM/DER CA certificate the server certificate must chain to (Keyspaces: the Amazon
-    /// root CA). When <c>null</c>, the operating system's trust store is used.
+    /// Path to a PEM/DER certificate of a CA to trust as well, for a server whose certificate comes from a CA of
+    /// your own. When <c>null</c>, only the operating system's trust store is used, which is right for Keyspaces.
     /// </summary>
     public string? CaCertificatePath { get; set; }
 }

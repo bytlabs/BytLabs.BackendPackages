@@ -237,19 +237,29 @@ public sealed class CassandraSessionFactory : IDisposable
             return new SSLOptions(SslProtocols.Tls12 | SslProtocols.Tls13, true, (_, _, _, errors) => errors == SslPolicyErrors.None);
 
         var ca = new X509Certificate2(tls.CaCertificatePath);
-        return new SSLOptions(SslProtocols.Tls12 | SslProtocols.Tls13, true, (_, certificate, _, errors) =>
-        {
-            if (errors == SslPolicyErrors.None)
-                return true;
-            if (certificate == null || (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) != 0)
-                return false;
+        return new SSLOptions(SslProtocols.Tls12 | SslProtocols.Tls13, true, (_, certificate, sent, errors) => IsTrusted(ca, certificate, sent, errors));
+    }
 
-            using var chain = new X509Chain();
-            chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-            chain.ChainPolicy.CustomTrustStore.Add(ca);
-            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-            return chain.Build(new X509Certificate2(certificate));
-        });
+    /// <summary>Whether the server's certificate has the right name and chains to <paramref name="ca"/>.</summary>
+    /// <param name="ca">The one root that is trusted.</param>
+    /// <param name="certificate">The server's certificate.</param>
+    /// <param name="sent">The chain .NET tried to build; its extra store holds the certificates the server sent.</param>
+    /// <param name="errors">What .NET found wrong, judged by the operating system's trust store.</param>
+    internal static bool IsTrusted(X509Certificate2 ca, X509Certificate? certificate, X509Chain? sent, SslPolicyErrors errors)
+    {
+        if (errors == SslPolicyErrors.None)
+            return true;
+        if (certificate == null || (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) != 0)
+            return false;
+
+        using var chain = new X509Chain();
+        chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+        chain.ChainPolicy.CustomTrustStore.Add(ca);
+        // To build the chain with, not to trust: a server certificate is often signed by an intermediate.
+        if (sent != null)
+            chain.ChainPolicy.ExtraStore.AddRange(sent.ChainPolicy.ExtraStore);
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        return chain.Build(new X509Certificate2(certificate));
     }
 
     // Whole milliseconds, rounded up: the driver reads 0 as "no limit".
