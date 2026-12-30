@@ -1,3 +1,5 @@
+using BytLabs.DataAccess.Cassandra.Configuration;
+using BytLabs.DataAccess.Cassandra.Schema;
 using BytLabs.DataAccess.Cassandra.Test.Model;
 using BytLabs.DataAccess.Cassandra.TimeSeries;
 using BytLabs.Infrastructure.Exceptions;
@@ -16,14 +18,14 @@ public class TableMapTests
 
     [Fact]
     public void Table_cql_matches_physical_model()
-        => Map().CreateTableCql("ks").Should()
+        => Map().CreateTableCql("ks", CassandraFlavor.Cassandra).Should()
             .Contain("CREATE TABLE IF NOT EXISTS ks.sensor_readings")
             .And.Contain("PRIMARY KEY ((device_id, channel, bucket), ts)")
             .And.Contain("CLUSTERING ORDER BY (ts DESC)");
 
     [Fact]
     public void Discriminator_adds_clustering_column()
-        => Map(b => b.Discriminator(p => p.Sequence)).CreateTableCql("ks").Should()
+        => Map(b => b.Discriminator(p => p.Sequence)).CreateTableCql("ks", CassandraFlavor.Cassandra).Should()
             .Contain("PRIMARY KEY ((device_id, channel, bucket), ts, sequence)")
             .And.Contain("CLUSTERING ORDER BY (ts DESC, sequence ASC)");
 
@@ -33,8 +35,28 @@ public class TableMapTests
         var map = Map();
         map.Columns.Count(c => c == "device_id").Should().Be(1);
         map.Columns.Should().Equal("device_id", "channel", "bucket", "ts", "reading", "sequence", "quality", "counter");
-        map.CreateTableCql("ks").Should().Contain("reading double").And.Contain("quality text").And.Contain("counter bigint");
+        map.CreateTableCql("ks", CassandraFlavor.Cassandra).Should().Contain("reading double").And.Contain("quality text").And.Contain("counter bigint");
     }
+
+    [Fact]
+    public void Keyspaces_tables_have_ttl_enabled()
+    {
+        Map().CreateTableCql("ks", CassandraFlavor.Keyspaces).Should()
+            .EndWith("AND CUSTOM_PROPERTIES = {'ttl':{'status':'enabled'}}");
+        Map().CreateTableCql("ks", CassandraFlavor.Cassandra).Should().NotContain("CUSTOM_PROPERTIES");
+    }
+
+    [Fact]
+    public void Column_definitions_name_the_types_and_the_primary_key()
+        => Map(b => b.Discriminator(p => p.Sequence)).ColumnDefinitions.Should().Equal(
+            new TimeSeriesColumn("device_id", "uuid", true),
+            new TimeSeriesColumn("channel", "text", true),
+            new TimeSeriesColumn("bucket", "timestamp", true),
+            new TimeSeriesColumn("ts", "timestamp", true),
+            new TimeSeriesColumn("sequence", "int", true),
+            new TimeSeriesColumn("reading", "double", false),
+            new TimeSeriesColumn("quality", "text", false),
+            new TimeSeriesColumn("counter", "bigint", false));
 
     [Fact]
     public void Column_override_renames_value_column()
@@ -49,7 +71,7 @@ public class TableMapTests
     [Fact]
     public void Byte_array_maps_to_blob()
         => new TimeSeriesTableMap<PackedReading, SensorKey>(new TimeSeriesOptionsBuilder<PackedReading, SensorKey>().Table("packed").Build())
-            .CreateTableCql("ks").Should().Contain("payload blob").And.Contain("extra blob");
+            .CreateTableCql("ks", CassandraFlavor.Cassandra).Should().Contain("payload blob").And.Contain("extra blob");
 
     [Fact]
     public void Byte_array_in_key_type_throws_naming_property()

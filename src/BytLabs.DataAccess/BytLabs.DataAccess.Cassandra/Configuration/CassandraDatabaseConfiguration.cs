@@ -133,6 +133,6 @@ public class CassandraSchemaConfiguration
     /// <summary>Replication factor of keyspaces created on Apache Cassandra (SimpleStrategy).</summary>
     public int ReplicationFactor { get; set; } = 1;
 
-    /// <summary>How long to wait for Keyspaces DDL to become ACTIVE.</summary>
+    /// <summary>How long to wait for a Keyspaces schema change: to be taken, when Keyspaces is busy, and then to be ready.</summary>
     public TimeSpan ActivePollTimeout { get; set; } = TimeSpan.FromMinutes(2);
 }

@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
+using BytLabs.DataAccess.Cassandra.Configuration;
 using BytLabs.DataAccess.Cassandra.Schema;
 using BytLabs.Domain.TimeSeries;
 using BytLabs.Infrastructure.Exceptions;
@@ -171,15 +172,20 @@ public sealed class TimeSeriesTableMap<TPoint, TKey> : ITimeSeriesTableDefinitio
     }
 
     /// <inheritdoc />
-    public string CreateTableCql(string keyspace)
-    {
-        var keyNames = string.Join(", ", _keyColumns.Select(c => c.Name));
-        var columns = _keyColumns
+    public IReadOnlyList<TimeSeriesColumn> ColumnDefinitions =>
+        _keyColumns
             .Append(MappedColumn.Fixed(BucketColumn))
             .Append(MappedColumn.Fixed(TimestampColumn))
             .Concat(_discriminator == null ? [] : [_discriminator])
-            .Concat(_valueColumns)
-            .Select(c => $"{c.Name} {c.CqlType}");
+            .Select(c => new TimeSeriesColumn(c.Name, c.CqlType, true))
+            .Concat(_valueColumns.Select(c => new TimeSeriesColumn(c.Name, c.CqlType, false)))
+            .ToList();
+
+    /// <inheritdoc />
+    public string CreateTableCql(string keyspace, CassandraFlavor flavor)
+    {
+        var keyNames = string.Join(", ", _keyColumns.Select(c => c.Name));
+        var columns = ColumnDefinitions.Select(c => $"{c.Name} {c.CqlType}");
 
         var clustering = _discriminator == null ? TimestampColumn : $"{TimestampColumn}, {_discriminator.Name}";
         var order = _discriminator == null ? $"{TimestampColumn} DESC" : $"{TimestampColumn} DESC, {_discriminator.Name} ASC";
@@ -189,6 +195,8 @@ public sealed class TimeSeriesTableMap<TPoint, TKey> : ITimeSeriesTableDefinitio
             .Append($"  {string.Join(", ", columns)},\n")
             .Append($"  PRIMARY KEY (({keyNames}, {BucketColumn}), {clustering})\n")
             .Append($") WITH CLUSTERING ORDER BY ({order})")
+            // Keyspaces ignores or refuses a row's TTL unless the table has it switched on.
+            .Append(flavor == CassandraFlavor.Keyspaces ? " AND CUSTOM_PROPERTIES = {'ttl':{'status':'enabled'}}" : string.Empty)
             .ToString();
     }
 
