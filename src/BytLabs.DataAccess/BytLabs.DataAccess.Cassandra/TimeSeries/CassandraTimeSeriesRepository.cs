@@ -19,6 +19,9 @@ namespace BytLabs.DataAccess.Cassandra.TimeSeries;
 /// never duplicate. Timestamps are stored in UTC, truncated to the millisecond.</description></item>
 /// <item><description>Writes are sent immediately; they take no part in, and are not rolled back with,
 /// the command transaction of a transactional data source.</description></item>
+/// <item><description>A row's own expiry is capped at 20 years. Cassandra can also refuse a write that
+/// would expire later than it can store: a default <c>cassandra:5</c> refuses one past
+/// 2038-01-19.</description></item>
 /// </list>
 /// </remarks>
 public sealed partial class CassandraTimeSeriesRepository<TPoint, TKey> : ITimeSeriesRepository<TPoint, TKey>

@@ -11,6 +11,9 @@ namespace BytLabs.DataAccess.Cassandra.Tenancy;
 /// </summary>
 public sealed class CassandraKeyspaceResolver
 {
+    /// <summary>Leaves room in a keyspace name for some of an unlisted tenant's id before its hash.</summary>
+    private const int MaxUnlistedPrefixLength = 24;
+
     private readonly Dictionary<string, string> _keyspaces;
     private readonly Dictionary<string, string> _owners;
     private readonly CassandraDatabaseConfiguration _config;
@@ -25,12 +28,15 @@ public sealed class CassandraKeyspaceResolver
     /// <see cref="ResolveFor"/> and <see cref="All"/> are available.
     /// </param>
     /// <exception cref="InfrastructureException">
-    /// A keyspace name is invalid, or two tenants map to the same keyspace.
+    /// A keyspace name is invalid, two tenants map to the same keyspace, or unlisted tenants are allowed
+    /// and <c>KeyspacePrefix</c> is empty or longer than 24 characters after cleaning.
     /// </exception>
     public CassandraKeyspaceResolver(CassandraDatabaseConfiguration config, ITenantIdProvider? tenants)
     {
         GuardClause.ArgumentIsNotNull(config, nameof(config));
         _tenants = tenants;
+        if (config.AllowUnlistedTenants)
+            EnsurePrefixForUnlisted(config.KeyspacePrefix);
         _config = config;
         _keyspaces = BuildMap(config);
         _owners = _keyspaces.ToDictionary(pair => pair.Value, pair => pair.Key, StringComparer.Ordinal);
@@ -66,6 +72,15 @@ public sealed class CassandraKeyspaceResolver
 
     /// <summary>Every configured tenant and its keyspace; unlisted tenants are not included.</summary>
     public IReadOnlyDictionary<string, string> All() => _keyspaces;
+
+    private static void EnsurePrefixForUnlisted(string prefix)
+    {
+        // Without a prefix an id such as "system_auth" would name a system keyspace.
+        var length = CassandraKeyspaceNaming.Clean(prefix ?? string.Empty).Length;
+        if (length is 0 or > MaxUnlistedPrefixLength)
+            throw new InfrastructureException(
+                $"KeyspacePrefix '{prefix}' must have 1 to {MaxUnlistedPrefixLength} usable characters when AllowUnlistedTenants is set.");
+    }
 
     internal static Dictionary<string, string> BuildMap(CassandraDatabaseConfiguration config)
     {

@@ -63,7 +63,12 @@ public class CassandraDatabaseConfiguration : DatabaseConfiguration
     /// <summary>
     /// Also accept a tenant that is not in <see cref="Tenants"/>; its keyspace is
     /// <c>CassandraKeyspaceNaming.ForUnlisted</c>. Default <c>false</c>. <c>CreateIfMissing</c> makes
-    /// no keyspace for such a tenant at host start.
+    /// no keyspace for such a tenant at host start. Needs a <see cref="KeyspacePrefix"/> of 1 to 24
+    /// characters after cleaning.
+    /// <para>
+    /// Listing a tenant that already has data as an unlisted one would move it to another keyspace:
+    /// list it with <c>Keyspace = CassandraKeyspaceNaming.ForUnlisted(prefix, id)</c>.
+    /// </para>
     /// </summary>
     public bool AllowUnlistedTenants { get; set; }
 
@@ -98,6 +103,10 @@ public class CassandraTenantConfiguration
     /// <summary>
     /// Explicit keyspace name; must already be valid (<c>[a-z][a-z0-9_]*</c>, at most 48 characters).
     /// When <c>null</c>, <c>{KeyspacePrefix}_{TenantId}</c> normalised is used.
+    /// <para>
+    /// A tenant that already has data as an unlisted one must be listed with
+    /// <c>CassandraKeyspaceNaming.ForUnlisted(prefix, id)</c> here, or it moves to another keyspace.
+    /// </para>
     /// </summary>
     public string? Keyspace { get; set; }
 }

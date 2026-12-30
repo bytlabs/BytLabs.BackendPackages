@@ -13,10 +13,11 @@ public static class CassandraKeyspaceNaming
     /// <summary>The longest keyspace name Cassandra accepts.</summary>
     public const int MaxLength = 48;
 
-    private const int HashLength = 8;
+    private const int HashLength = 16;
 
     private static readonly Regex ValidName = new("^[a-z][a-z0-9_]*$", RegexOptions.Compiled);
-    private static readonly Regex EndsLikeHash = new("(^|_)[0-9a-f]{8}$", RegexOptions.Compiled);
+    private static readonly Regex EndsLikeHash = new("(^|_)[0-9a-f]{16}$", RegexOptions.Compiled);
+    private static readonly UTF8Encoding StrictUtf8 = new(false, throwOnInvalidBytes: true);
 
     /// <summary>
     /// Builds <c>{prefix}_{tenantId}</c>: lowercased, every character outside <c>[a-z0-9]</c>
@@ -47,7 +48,7 @@ public static class CassandraKeyspaceNaming
     /// <summary>
     /// The keyspace name of a tenant that is not listed in configuration. Like <see cref="Normalize"/>,
     /// but never refuses a long or unusual id, and keeps different ids apart: <c>_</c> and the first
-    /// 8 hex digits of SHA-256 of the exact id (UTF-8) are added whenever the name alone would not say
+    /// 16 hex digits of SHA-256 of the exact id (UTF-8) are added whenever the name alone would not say
     /// which id it came from. The name is cut so that they fit in 48 characters.
     /// </summary>
     /// <remarks>
@@ -55,12 +56,24 @@ public static class CassandraKeyspaceNaming
     /// longer than 48 characters, when <c>t_</c> had to go in front of the id, and when the id itself
     /// ends like such a name.
     /// </remarks>
-    /// <example><c>("telematics", "a_b")</c> → <c>telematics_a_b</c>; <c>("telematics", "a-b")</c> → <c>telematics_a_b_</c> and 8 hex digits.</example>
-    /// <exception cref="InfrastructureException">The tenant id is empty or blank.</exception>
+    /// <example><c>("telematics", "a_b")</c> → <c>telematics_a_b</c>; <c>("telematics", "a-b")</c> → <c>telematics_a_b_</c> and 16 hex digits.</example>
+    /// <exception cref="InfrastructureException">
+    /// The tenant id is empty or blank, or has an unpaired surrogate (all of them encode to the same bytes).
+    /// </exception>
     public static string ForUnlisted(string prefix, string tenantId)
     {
         if (string.IsNullOrWhiteSpace(tenantId))
             throw new InfrastructureException("A blank tenant id has no keyspace.");
+
+        byte[] bytes;
+        try
+        {
+            bytes = StrictUtf8.GetBytes(tenantId);
+        }
+        catch (EncoderFallbackException)
+        {
+            throw new InfrastructureException("A tenant id with an unpaired surrogate has no keyspace.");
+        }
 
         var tenantPart = Clean(tenantId);
         var prefixPart = Clean(prefix ?? string.Empty);
@@ -75,7 +88,7 @@ public static class CassandraKeyspaceNaming
             && name.Length <= MaxLength)
             return name;
 
-        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(tenantId)))[..HashLength].ToLowerInvariant();
+        var hash = Convert.ToHexString(SHA256.HashData(bytes))[..HashLength].ToLowerInvariant();
         var room = MaxLength - HashLength - 1;
         return $"{name[..Math.Min(name.Length, room)].TrimEnd('_')}_{hash}";
     }
@@ -91,7 +104,8 @@ public static class CassandraKeyspaceNaming
                 $"Keyspace '{keyspace}' configured for tenant '{tenantId}' is invalid: it must match [a-z][a-z0-9_]* and be at most {MaxLength} characters.");
     }
 
-    private static string Clean(string value)
+    /// <summary>The part of a keyspace name that <paramref name="value"/> turns into.</summary>
+    internal static string Clean(string value)
     {
         var sb = new StringBuilder(value.Length);
         foreach (var c in value.ToLowerInvariant())

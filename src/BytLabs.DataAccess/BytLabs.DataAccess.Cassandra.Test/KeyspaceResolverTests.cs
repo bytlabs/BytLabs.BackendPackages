@@ -67,6 +67,57 @@ public class KeyspaceResolverTests
     }
 
     [Fact]
+    public void Resolver_listing_an_unlisted_tenant_with_its_name_keeps_its_keyspace()
+    {
+        var config = Config();
+        config.AllowUnlistedTenants = true;
+        var before = new CassandraKeyspaceResolver(config, null).ResolveFor("a-b");
+
+        config.Tenants.Add(new CassandraTenantConfiguration
+        {
+            TenantId = "a-b",
+            Keyspace = CassandraKeyspaceNaming.ForUnlisted(config.KeyspacePrefix, "a-b"),
+        });
+
+        new CassandraKeyspaceResolver(config, null).ResolveFor("a-b").Should().Be(before);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("---")]
+    [InlineData("abcdefghijklmnopqrstuvwxy")] // 25 characters
+    public void Resolver_unlisted_tenants_need_a_short_prefix(string prefix)
+    {
+        var config = Config();
+        config.KeyspacePrefix = prefix;
+        config.AllowUnlistedTenants = true;
+
+        FluentActions.Invoking(() => new CassandraKeyspaceResolver(config, null))
+            .Should().Throw<InfrastructureException>().WithMessage("*KeyspacePrefix*AllowUnlistedTenants*");
+    }
+
+    [Theory]
+    [InlineData("abcdefghijklmnopqrstuvwx")] // 24 characters
+    [InlineData("--abcdefghijklmnopqrstuvwx--")] // 24 after cleaning
+    public void Resolver_unlisted_tenants_take_a_prefix_of_24(string prefix)
+    {
+        var config = Config();
+        config.KeyspacePrefix = prefix;
+        config.AllowUnlistedTenants = true;
+
+        new CassandraKeyspaceResolver(config, null).ResolveFor("acme").Should().Be("abcdefghijklmnopqrstuvwx_acme");
+    }
+
+    [Fact]
+    public void Resolver_listed_tenants_need_no_prefix()
+    {
+        var config = Config(new CassandraTenantConfiguration { TenantId = "acme" });
+        config.KeyspacePrefix = string.Empty;
+
+        new CassandraKeyspaceResolver(config, null).ResolveFor("acme").Should().Be("acme");
+    }
+
+    [Fact]
     public void Resolver_All_lists_listed_tenants_only()
     {
         var config = Config(new CassandraTenantConfiguration { TenantId = "Test" });

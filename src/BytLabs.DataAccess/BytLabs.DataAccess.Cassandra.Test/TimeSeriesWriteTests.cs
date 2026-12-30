@@ -223,6 +223,28 @@ public class TimeSeriesWriteTests(CassandraFixture cassandra)
         (await TtlsAsync(plain, device)).Single().Should().BeNull();
     }
 
+    [Theory, Trait("Category", "Cassandra")]
+    [InlineData("w_ttl", 1)]
+    [InlineData("w_expiry", null)]
+    public async Task A_rows_own_expiry_beats_the_table_ttl_in_one_batch(string table, int? tableHours)
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, table, tableHours is { } hours ? b => b.Ttl(TimeSpan.FromHours(hours)) : null);
+        var device = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+
+        // Same series and day: one partition, one batch.
+        await Clocked(h, now).AppendBatchAsync(
+            [new SensorReading(device, "temp", T0, 0), new SensorReading(device, "temp", T0.AddMinutes(1), 2)],
+            p => p.Reading == 0 ? null : now.AddHours(p.Reading), CancellationToken.None);
+
+        var ttls = await TtlsAsync(h, device);
+        if (tableHours == null)
+            ttls[0].Should().BeNull();
+        else
+            ttls[0].Should().BeInRange(3540, 3600);
+        ttls[1].Should().BeInRange(7140, 7200);
+    }
+
     [Fact]
     public void An_expiry_over_20_years_is_capped()
         => CassandraTimeSeriesRepository<SensorReading, SensorKey>.TtlSeconds(T0.AddYears(25), null, T0, out _)

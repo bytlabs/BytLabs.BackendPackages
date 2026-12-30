@@ -37,7 +37,9 @@ public interface ITimeSeriesRepository<TPoint, TSeriesKey>
     /// <remarks>
     /// <c>null</c> means no expiry given: the series' configured retention applies, if it has one. A
     /// point whose expiry is now or past is not written, and a stored copy of it is left as it is.
-    /// The time left is counted in whole seconds, rounded up, and the store may cap it.
+    /// The time left is counted in whole seconds, rounded up, and the store may cap it. A store may also
+    /// have a latest date it can keep a row until; the write then fails, and in a batch other rows may
+    /// already be stored.
     /// </remarks>
     Task AppendAsync(TPoint point, DateTimeOffset? expiresAt, CancellationToken ct);
 

@@ -43,7 +43,7 @@ public class KeyspaceNamingTests
 
     [Fact]
     public void Unlisted_changed_key_gets_the_hash_of_the_exact_key()
-        => CassandraKeyspaceNaming.ForUnlisted("telematics", "a-b").Should().MatchRegex("^telematics_a_b_[0-9a-f]{8}$")
+        => CassandraKeyspaceNaming.ForUnlisted("telematics", "a-b").Should().MatchRegex("^telematics_a_b_[0-9a-f]{16}$")
             .And.Be("telematics_a_b_" + Hash("a-b"));
 
     [Theory]
@@ -60,7 +60,7 @@ public class KeyspaceNamingTests
 
     [Fact]
     public void Unlisted_cut_name_has_no_doubled_underscore()
-        => CassandraKeyspaceNaming.ForUnlisted("p", new string('a', 36) + "-tail-of-the-key").Should().NotContain("__");
+        => CassandraKeyspaceNaming.ForUnlisted("p", new string('a', 28) + "-tail-of-the-key").Should().NotContain("__");
 
     [Fact]
     public void Unlisted_key_with_no_valid_characters_is_the_prefix_and_the_hash()
@@ -102,6 +102,19 @@ public class KeyspaceNamingTests
         CassandraKeyspaceNaming.ForUnlisted("", "t_3pl").Should().Be("t_3pl");
     }
 
+    [Fact]
+    public void Unlisted_key_with_an_unpaired_surrogate_throws()
+    {
+        // Built here: test data with half a character does not survive xUnit's serialisation.
+        foreach (var key in new[] { "a\uD800", "a\uDC00", "\uDC00\uD800" })
+            FluentActions.Invoking(() => CassandraKeyspaceNaming.ForUnlisted("telematics", key))
+                .Should().Throw<InfrastructureException>().WithMessage("*surrogate*");
+    }
+
+    [Fact]
+    public void Unlisted_key_with_a_paired_surrogate_gets_a_name()
+        => CassandraKeyspaceNaming.ForUnlisted("telematics", "a\U0001F69A").Should().Be("telematics_a_" + Hash("a\U0001F69A"));
+
     private static string Hash(string key)
-        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..8].ToLowerInvariant();
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..16].ToLowerInvariant();
 }
