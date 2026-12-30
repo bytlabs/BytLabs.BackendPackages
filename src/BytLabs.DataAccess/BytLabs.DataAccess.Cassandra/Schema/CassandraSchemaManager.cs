@@ -48,8 +48,8 @@ public interface ICassandraSchemaManager
     /// tenant's writes first: a row written while this runs may or may not survive. <paramref name="ct"/> is
     /// honoured between tables only: once a table's drop is sent, the call goes on until that table is back, for at
     /// most <c>ActivePollTimeout</c> per step. When it fails or is cancelled, some tables may already be empty, and
-    /// after a failure one may be missing; calling it again, or <see cref="EnsureTenantSchemaAsync"/>, puts that
-    /// right.
+    /// after a failure one may be missing. Calling it again, or <see cref="EnsureTenantSchemaAsync"/>, puts that
+    /// right; after a failure, wait a moment first, since a drop may still be under way.
     /// </remarks>
     /// <exception cref="InfrastructureException">The tenant may not use this source (nothing is deleted), or as for
     /// <see cref="EnsureTenantSchemaAsync"/>.</exception>

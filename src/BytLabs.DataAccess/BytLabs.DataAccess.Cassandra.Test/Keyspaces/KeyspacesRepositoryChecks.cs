@@ -243,7 +243,7 @@ public sealed class KeyspacesRepositoryChecks(KeyspacesRepositoryFixture keyspac
         Task<IReadOnlyList<GrowingReading>> ReadAsync() => repository.LatestAsync(key, 10, at, CancellationToken.None);
 
         await repository.AppendAsync(new GrowingReading(key.DeviceId, key.Channel, at, 1), CancellationToken.None);
-        await levelled.AppendAsync(new GrownReading(key.DeviceId, key.Channel, at.AddSeconds(-1), 1, 7), CancellationToken.None);
+        await levelled.AppendAsync(new GrownReading(key.DeviceId, key.Channel, at.AddMilliseconds(500), 1, 7), CancellationToken.None);
         (await ReadAsync()).Should().HaveCount(2);
 
         var watch = Stopwatch.StartNew();
