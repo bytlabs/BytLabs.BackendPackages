@@ -119,7 +119,10 @@ public sealed class TimeSeriesTableMap<TPoint, TKey> : ITimeSeriesTableDefinitio
         return _keyColumns.Select(c => c.ToDb(c.Property == null ? key : c.Property.GetValue(key))).ToArray();
     }
 
-    /// <summary>The driver values of every column (see <see cref="Columns"/>) for <paramref name="point"/>.</summary>
+    /// <summary>
+    /// The driver values of every column (see <see cref="Columns"/>) for <paramref name="point"/>. With
+    /// <see cref="TimeSeriesOptions.LeaveNullsUnset"/>, a <c>null</c> value column is <see cref="Unset.Value"/>.
+    /// </summary>
     public object?[] RowValues(TPoint point)
     {
         GuardClause.ArgumentIsNotNull(point!, nameof(point));
@@ -128,7 +131,8 @@ public sealed class TimeSeriesTableMap<TPoint, TKey> : ITimeSeriesTableDefinitio
             .Append(TimeBucketMath.Floor(ts, Options.Bucket))
             .Append(ts)
             .Concat(_discriminator == null ? [] : [_discriminator.ToDb(_discriminator.Property!.GetValue(point))])
-            .Concat(_valueColumns.Select(c => c.ToDb(c.Property!.GetValue(point))))
+            .Concat(_valueColumns.Select(c => c.ToDb(c.Property!.GetValue(point))
+                ?? (Options.LeaveNullsUnset ? (object)Unset.Value : null)))
             .ToArray();
     }
 

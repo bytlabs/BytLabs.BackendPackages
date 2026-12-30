@@ -19,6 +19,12 @@ public sealed class TimeSeriesOptions
     public TimeSpan? Ttl { get; init; }
 
     /// <summary>
+    /// When set, a <c>null</c> value is not written at all, so no tombstone is made and a row that is
+    /// already there keeps its old value. Default <c>false</c>: <c>null</c> overwrites.
+    /// </summary>
+    public bool LeaveNullsUnset { get; init; }
+
+    /// <summary>
     /// Most partitions one <c>QueryRangeAsync</c> call reads before returning (possibly fewer
     /// items, even none, plus a continuation token). Default 48.
     /// </summary>
@@ -50,6 +56,7 @@ public sealed class TimeSeriesOptionsBuilder<TPoint, TKey>
     private string? _table;
     private TimeBucket _bucket = TimeBucket.Day;
     private TimeSpan? _ttl;
+    private bool _leaveNullsUnset;
     private int _maxBucketsPerPage = 48;
     private TimeSpan _maxLookback = TimeSpan.FromDays(30);
     private LambdaExpression? _discriminator;
@@ -75,6 +82,19 @@ public sealed class TimeSeriesOptionsBuilder<TPoint, TKey>
         if (ttl < TimeSpan.FromSeconds(1))
             throw new ArgumentOutOfRangeException(nameof(ttl), ttl, "TTL must be at least one second.");
         _ttl = ttl;
+        return this;
+    }
+
+    /// <summary>
+    /// Leaves <c>null</c> value columns unset instead of writing <c>null</c>, which makes no tombstone.
+    /// </summary>
+    /// <remarks>
+    /// Never use it where a row can be overwritten by a different reading (same key, millisecond and
+    /// discriminator): a field the new reading leaves <c>null</c> keeps the old reading's value.
+    /// </remarks>
+    public TimeSeriesOptionsBuilder<TPoint, TKey> LeaveNullsUnset()
+    {
+        _leaveNullsUnset = true;
         return this;
     }
 
@@ -128,6 +148,7 @@ public sealed class TimeSeriesOptionsBuilder<TPoint, TKey>
             Table = _table,
             Bucket = _bucket,
             Ttl = _ttl,
+            LeaveNullsUnset = _leaveNullsUnset,
             MaxBucketsPerPage = _maxBucketsPerPage,
             MaxLookback = _maxLookback,
             Discriminator = _discriminator,

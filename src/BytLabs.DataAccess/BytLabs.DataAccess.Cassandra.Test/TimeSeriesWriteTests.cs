@@ -66,6 +66,30 @@ public class TimeSeriesWriteTests(CassandraFixture cassandra)
     }
 
     [Fact, Trait("Category", "Cassandra")]
+    public async Task Null_overwrites_by_default()
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "w_plain");
+        var device = Guid.NewGuid();
+
+        await h.Repository.AppendAsync(new SensorReading(device, "temp", T0, 1, Counter: 5), CancellationToken.None);
+        await h.Repository.AppendAsync(new SensorReading(device, "temp", T0, 1, Counter: null), CancellationToken.None);
+
+        (await h.RowsAsync("Test", device)).Single().GetValue<long?>("counter").Should().BeNull();
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
+    public async Task Null_is_left_unset_when_asked()
+    {
+        using var h = await TimeSeriesHarness.CreateAsync(cassandra, "w_unset", b => b.LeaveNullsUnset());
+        var device = Guid.NewGuid();
+
+        await h.Repository.AppendAsync(new SensorReading(device, "temp", T0, 1, Counter: 5), CancellationToken.None);
+        await h.Repository.AppendAsync(new SensorReading(device, "temp", T0, 1, Counter: null), CancellationToken.None);
+
+        (await h.RowsAsync("Test", device)).Single().GetValue<long?>("counter").Should().Be(5);
+    }
+
+    [Fact, Trait("Category", "Cassandra")]
     public async Task Ttl_is_written()
     {
         using var h = await TimeSeriesHarness.CreateAsync(cassandra, "w_ttl", b => b.Ttl(TimeSpan.FromHours(1)));
